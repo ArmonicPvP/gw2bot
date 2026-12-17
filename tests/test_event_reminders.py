@@ -209,15 +209,19 @@ class TestReminderMessages:
 
 
 class TestReminderParticipants:
-    def test_only_seated_members_are_reminded(self, store: EventStore) -> None:
+    def test_waitlisted_members_are_reminded_too(
+        self,
+        store: EventStore,
+    ) -> None:
         event = create_event(store)
         occurrence = store.create_occurrence(event.event_id, event.start_time)
         sign_up(store, occurrence.occurrence_id, 11)
         sign_up(store, occurrence.occurrence_id, 22, waitlisted=True)
+        sign_up(store, occurrence.occurrence_id, 33)
 
         signups = store.get_signups(occurrence.occurrence_id)
 
-        assert reminder_participants(signups) == [11]
+        assert reminder_participants(signups) == [11, 22, 33]
 
 
 class TestDueReminderOffsets:
@@ -424,7 +428,7 @@ class TestSendReminder:
             f"<@11>: Kitty Cleanup starts <t:{int(START.timestamp())}:R>"
         )
 
-    async def test_a_roster_without_seated_members_is_not_pinged(
+    async def test_a_waitlist_alone_is_still_pinged(
         self,
         bot: Any,
         store: EventStore,
@@ -436,6 +440,25 @@ class TestSendReminder:
             participants=(),
             waitlisted=(33,),
         )
+        signups = store.get_signups(occurrence.occurrence_id)
+
+        assert await send_reminder(bot, event, occurrence, signups) is True
+
+        channel.thread.send.assert_awaited_once()
+        call = channel.thread.send.await_args
+        assert call is not None
+        assert call.args[0].startswith("<@33>: ")
+        assert [
+            mention.id for mention in call.kwargs["allowed_mentions"].users
+        ] == [33]
+
+    async def test_an_empty_roster_is_not_pinged(
+        self,
+        bot: Any,
+        store: EventStore,
+        channel: FakeChannel,
+    ) -> None:
+        event, occurrence = await post_event(bot, store, participants=())
         signups = store.get_signups(occurrence.occurrence_id)
 
         assert await send_reminder(bot, event, occurrence, signups) is False

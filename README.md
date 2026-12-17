@@ -281,7 +281,7 @@ posts up to three reports daily:
 | --- | --- |
 | `/event new` | Creates and posts an event through three short forms: details, schedule, and repeat. You are signed up for it as its leader. |
 | `/event edit event_id:<event>` | Edits an event and its roster. Events that have started can only have their roster edited. |
-| `/event remind event_id:<event>` | Pings the next run's seated members now. |
+| `/event remind event_id:<event>` | Pings the next run's seated and waitlisted members now. |
 | `/event cancel event_id:<event>` | Cancels the next run of a repeating event and posts the one after. |
 | `/event delete event_id:<event>` | Ends an event. Past runs stay on the calendar and in statistics. |
 | `/event restore event_id:<event>` | Puts back a deleted event, or undoes an event's last edit. |
@@ -346,7 +346,7 @@ start with `[GW2]` are stored in `/settings roles event_ping` once, on the first
 start, so existing events keep pinging them. After that, a role's name makes no
 difference.
 
-**Reminders.** Seated members are pinged in the signup thread or forum post an
+**Reminders.** Seated and waitlisted members are pinged in the signup thread or forum post an
 hour before, 15 minutes before, and at the start.
 
 **Repeating events** run daily, weekly or monthly. Each new run is posted when

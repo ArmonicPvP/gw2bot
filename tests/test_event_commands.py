@@ -8684,6 +8684,17 @@ class TestRemindCommand:
             waitlisted=False,
         )
 
+    @staticmethod
+    def _waitlist(store: EventStore, occurrence_id: int, user_id: int) -> None:
+        store.add_signup(
+            occurrence_id=occurrence_id,
+            discord_user_id=user_id,
+            role=EventRole.DPS,
+            assigned_role=None,
+            flex_roles=(),
+            waitlisted=True,
+        )
+
     async def test_remind_rejects_users_without_the_create_role(
         self,
         fake_bot: Any,
@@ -8816,6 +8827,30 @@ class TestRemindCommand:
         assert [mention.id for mention in allowed.users] == [11, 22]
         interaction.response.defer.assert_awaited_once()
         interaction.followup.send.assert_awaited_once()
+        assert "2 member(s)" in interaction.followup.send.await_args.args[0]
+
+    async def test_remind_pings_the_waitlist_with_the_roster(
+        self,
+        fake_bot: Any,
+        store: EventStore,
+        channel: FakeChannel,
+    ) -> None:
+        group = EventCommands(fake_bot)
+        event, occurrence = make_posted_edit_event(store)
+        self._seat(store, occurrence.occurrence_id, 11)
+        self._waitlist(store, occurrence.occurrence_id, 22)
+        interaction = make_interaction(role_ids=(EVENT_CREATE_ROLE_ID,))
+
+        await cast(Any, group.remind.callback)(
+            group, interaction, event.event_id
+        )
+
+        channel.thread.send.assert_awaited_once()
+        call = channel.thread.send.await_args
+        assert call is not None
+        assert call.args[0].startswith("<@11> <@22>: ")
+        allowed = call.kwargs["allowed_mentions"]
+        assert [mention.id for mention in allowed.users] == [11, 22]
         assert "2 member(s)" in interaction.followup.send.await_args.args[0]
 
     async def test_remind_refuses_an_occurrence_that_just_ended(

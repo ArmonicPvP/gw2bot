@@ -28,15 +28,11 @@ LOGGER = logging.getLogger(__name__)
 
 
 def reminder_participants(signups: Sequence[EventSignup]) -> list[int]:
-    # Only seated members are participating: a waitlisted member has no place in
-    # the squad yet, so telling them the event is about to start would be an
-    # invitation to show up for a seat they do not have. Store order is sign-up
-    # order, which keeps the ping list stable between reminders.
-    return [
-        signup.discord_user_id
-        for signup in signups
-        if not signup.waitlisted
-    ]
+    # Waitlisted members are reminded alongside the seated ones: a seat can free
+    # up right up to the start, and a waitlisted member who is already on hand
+    # can take it. Store order is sign-up order, which keeps the ping list
+    # stable between reminders.
+    return [signup.discord_user_id for signup in signups]
 
 
 def occurrence_finished(
@@ -105,7 +101,7 @@ async def send_reminder(
     occurrence: EventOccurrence,
     signups: Sequence[EventSignup],
 ) -> bool:
-    """Ping an occurrence's seated members where the event was posted.
+    """Ping an occurrence's roster, waitlist included, where it was posted.
 
     Returns whether the ping was delivered. False means it was not: there was
     nobody to ping, nowhere to ping them, or Discord refused the message. Every
