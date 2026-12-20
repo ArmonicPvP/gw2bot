@@ -60,6 +60,7 @@ def main() -> None:
             config.gw2_api_key,
             config.discord_oauth_client_secret,
             config.web_session_secret,
+            config.commander_application_secret,
         )
     )
     bot = Gw2Bot(

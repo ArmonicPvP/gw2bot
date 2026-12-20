@@ -20,6 +20,7 @@ from gw2bot.gw2 import (
     guild_storage,
     member_count,
 )
+from gw2bot.applications import relay_commander_application
 from gw2bot.config import (
     NOTIFICATION_CHANNEL_SETTING,
     BootstrapConfig,
@@ -174,6 +175,7 @@ class Gw2Bot(discord.Client):
                 config.discord_token,
                 config.discord_oauth_client_secret,
                 config.web_session_secret,
+                config.commander_application_secret,
             )
         )
         self._session: aiohttp.ClientSession | None = None
@@ -448,6 +450,7 @@ class Gw2Bot(discord.Client):
                 self._config.gw2_api_key,
                 self._config.discord_oauth_client_secret,
                 self._config.web_session_secret,
+                self._config.commander_application_secret,
             )
         )
         restarted: list[str] = []
@@ -621,6 +624,23 @@ class Gw2Bot(discord.Client):
                 "not run; the guild bank ledger and the raffle contribution "
                 "channel are unaffected",
                 f"/settings {NOTIFICATION_CHANNEL_SETTING}",
+            )
+        missing_applications = (
+            self._config.missing_commander_application_settings
+        )
+        if len(missing_applications) == 1:
+            # Only one of the two is set, so somebody started on the relay
+            # and the form's submissions are being refused.
+            LOGGER.warning(
+                "The commander application relay is disabled because %s is "
+                "not set: submissions from the form are refused",
+                f"/settings {missing_applications[0]}",
+            )
+        elif not missing_applications and not self._config.web_calendar_enabled:
+            LOGGER.warning(
+                "The commander application relay is configured but the web "
+                "site is not running, so the form has nowhere to send "
+                "submissions: set WEB_ENABLED=true and the web settings"
             )
         missing_web = self._config.missing_web_settings
         if self._config.web_enabled and missing_web:
@@ -859,6 +879,10 @@ class Gw2Bot(discord.Client):
         embeds: Sequence[discord.Embed] = (),
     ) -> bool:
         return await self._try_send_notification(message, embeds)
+
+    async def relay_commander_application(self, link: str) -> bool:
+        """Announce a submitted commander application; see applications."""
+        return await relay_commander_application(self, link)
 
     async def resolve_guild_member(
         self,

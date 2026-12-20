@@ -156,6 +156,11 @@ class Config:
     trial_forum_channel_id: int = DEFAULT_TRIAL_FORUM_CHANNEL_ID
     trial_accepted_tag_id: int = DEFAULT_TRIAL_ACCEPTED_TAG_ID
     trial_in_review_tag_id: int = DEFAULT_TRIAL_IN_REVIEW_TAG_ID
+    # Where a submitted commander application is announced, and the secret
+    # the form's script proves itself with. Both unset by default: the relay
+    # is off until an officer sets both.
+    commander_application_channel_id: int | None = None
+    commander_application_secret: str | None = None
 
     @property
     def missing_gw2_api_settings(self) -> tuple[str, ...]:
@@ -196,6 +201,29 @@ class Config:
             )
             if value is None
         )
+
+    @property
+    def missing_commander_application_settings(self) -> tuple[str, ...]:
+        """Names of the unset settings the application relay needs."""
+        return tuple(
+            name
+            for name, value in (
+                (
+                    "channels commander_applications",
+                    self.commander_application_channel_id,
+                ),
+                (
+                    "commander_application_secret",
+                    self.commander_application_secret,
+                ),
+            )
+            if value is None
+        )
+
+    @property
+    def commander_applications_enabled(self) -> bool:
+        """Whether a submitted application has somewhere to be announced."""
+        return not self.missing_commander_application_settings
 
     @property
     def web_calendar_enabled(self) -> bool:

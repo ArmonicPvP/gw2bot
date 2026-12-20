@@ -5209,3 +5209,160 @@ class TestFoodCostApi:
             for addition in payload["feasts"][0]["additions"]
         ] == [None]
         assert "secret-connection-string" not in caplog.text
+
+
+APPLICATION_SECRET = "application-secret-value-0123456789abcdef"
+APPLICATION_CHANNEL_ID = 4321
+APPLICATION_LINK = (
+    "https://docs.google.com/forms/d/form-id/edit#response=response-id"
+)
+
+
+class TestCommanderApplicationRelay:
+    @pytest.fixture
+    def relay(self, bot: FakeBot) -> AsyncMock:
+        bot._config = replace(
+            make_config(),
+            commander_application_channel_id=APPLICATION_CHANNEL_ID,
+            commander_application_secret=APPLICATION_SECRET,
+        )
+        relay = AsyncMock(return_value=True)
+        setattr(bot, "relay_commander_application", relay)
+        return relay
+
+    async def post(
+        self,
+        client: TestClient,
+        payload: object,
+        secret: str = APPLICATION_SECRET,
+    ) -> aiohttp.ClientResponse:
+        return await client.post(
+            server_module.COMMANDER_APPLICATION_PATH,
+            json=payload,
+            headers={"Authorization": f"Bearer {secret}"},
+        )
+
+    async def test_a_submission_is_relayed_without_a_session(
+        self,
+        client: TestClient,
+        relay: AsyncMock,
+    ) -> None:
+        response = await self.post(client, {"url": APPLICATION_LINK})
+
+        assert response.status == 200
+        relay.assert_awaited_once_with(APPLICATION_LINK)
+
+    async def test_an_unconfigured_relay_answers_as_if_absent(
+        self,
+        client: TestClient,
+        bot: FakeBot,
+    ) -> None:
+        relay = AsyncMock(return_value=True)
+        setattr(bot, "relay_commander_application", relay)
+
+        response = await self.post(client, {"url": APPLICATION_LINK})
+
+        assert response.status == 404
+        relay.assert_not_awaited()
+
+    async def test_the_wrong_secret_is_refused(
+        self,
+        client: TestClient,
+        relay: AsyncMock,
+    ) -> None:
+        response = await self.post(
+            client,
+            {"url": APPLICATION_LINK},
+            secret="not-the-secret",
+        )
+
+        assert response.status == 401
+        relay.assert_not_awaited()
+
+    async def test_a_missing_secret_is_refused(
+        self,
+        client: TestClient,
+        relay: AsyncMock,
+    ) -> None:
+        response = await client.post(
+            server_module.COMMANDER_APPLICATION_PATH,
+            json={"url": APPLICATION_LINK},
+        )
+
+        assert response.status == 401
+        relay.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"url": "https://evil.example.com/forms/d/x"},
+            {"url": 12},
+            {},
+            ["not", "an", "object"],
+        ],
+    )
+    async def test_anything_but_a_forms_link_is_refused(
+        self,
+        client: TestClient,
+        relay: AsyncMock,
+        payload: object,
+    ) -> None:
+        response = await self.post(client, payload)
+
+        assert response.status == 400
+        relay.assert_not_awaited()
+
+    async def test_an_unreadable_body_is_refused(
+        self,
+        client: TestClient,
+        relay: AsyncMock,
+    ) -> None:
+        response = await client.post(
+            server_module.COMMANDER_APPLICATION_PATH,
+            data=b"{not json",
+            headers={"Authorization": f"Bearer {APPLICATION_SECRET}"},
+        )
+
+        assert response.status == 400
+        relay.assert_not_awaited()
+
+    async def test_an_oversized_body_is_refused(
+        self,
+        client: TestClient,
+        relay: AsyncMock,
+    ) -> None:
+        response = await self.post(
+            client,
+            {"url": APPLICATION_LINK, "padding": "x" * 5000},
+        )
+
+        assert response.status == 413
+        relay.assert_not_awaited()
+
+    async def test_a_failed_delivery_is_reported_to_the_script(
+        self,
+        client: TestClient,
+        relay: AsyncMock,
+    ) -> None:
+        relay.return_value = False
+
+        response = await self.post(client, {"url": APPLICATION_LINK})
+
+        assert response.status == 502
+
+    async def test_the_secret_and_link_never_reach_the_log(
+        self,
+        client: TestClient,
+        relay: AsyncMock,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        with caplog.at_level("DEBUG"):
+            await self.post(client, {"url": APPLICATION_LINK})
+            await self.post(
+                client,
+                {"url": APPLICATION_LINK},
+                secret=APPLICATION_SECRET + "x",
+            )
+
+        assert APPLICATION_SECRET not in caplog.text
+        assert "response-id" not in caplog.text

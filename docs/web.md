@@ -21,6 +21,14 @@ That redirect is in `PUBLIC_PATHS` because it carries nothing about a member -
 `auth._RETURN_TARGET_PATHS` is the closed set a `?next=` may name. A new page
 needs its path added there or sign-in will drop the reader on the calendar.
 
+`/api/commander-applications` is the one route a member never calls: the
+commander application form's Apps Script posts each submission's link there.
+It is in `PUBLIC_PATHS` because Google has no session, and checks the
+encrypted `commander_application_secret` from the `Authorization` header
+instead, answering 404 while the relay is unconfigured. It reads its two
+settings off the bot at call time, because changing them does not rebuild
+the server. The posting itself lives in `applications/relay.py`.
+
 The dashboards gated behind a `/settings roles` role live under `/admin`:
 `/admin/food`, `/admin/roster`, `/admin/gold` and `/admin/events`. The first
 three answered at `/food`, `/roster` and `/gold` before; `LEGACY_DASHBOARD_PATHS`

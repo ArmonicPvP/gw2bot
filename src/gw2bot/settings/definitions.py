@@ -292,6 +292,15 @@ def _parse_session_secret(value: str) -> object:
     return secret
 
 
+def _parse_application_secret(value: str) -> object:
+    secret = value.strip()
+    if len(secret) < 32:
+        raise ConfigurationError(
+            "commander_application_secret must be at least 32 characters"
+        )
+    return secret
+
+
 SETTING_DEFINITIONS: tuple[SettingDefinition, ...] = (
     SettingDefinition(
         name="discord_notification_channel_id",
@@ -463,6 +472,19 @@ SETTING_DEFINITIONS: tuple[SettingDefinition, ...] = (
             "who leaves loses access without waiting for this to expire."
         ),
         parse=_parse_positive_int("web_session_ttl_seconds"),
+    ),
+    SettingDefinition(
+        name="commander_application_secret",
+        field="commander_application_secret",
+        encrypted=True,
+        description=(
+            "Random secret of at least 32 characters that the commander "
+            "application form's script sends with each submission, so only "
+            "the form can announce one. Put the same value in the script. "
+            "Generate one with: python -c \"import secrets; "
+            "print(secrets.token_urlsafe(48))\""
+        ),
+        parse=_parse_application_secret,
     ),
     SettingDefinition(
         name="raffle_draw",
@@ -651,6 +673,18 @@ SETTING_DEFINITIONS: tuple[SettingDefinition, ...] = (
             "command server."
         ),
         parse=_parse_discord_id("raffle_contribution"),
+        validates=ValidationTarget.TEXT_CHANNEL,
+    ),
+    SettingDefinition(
+        name="commander_applications",
+        field="commander_application_channel_id",
+        group=CHANNELS_GROUP,
+        description=(
+            "Channel where the bot announces each submitted commander "
+            "application with a link to it. It must belong to the command "
+            "server. Unset it and submissions are refused."
+        ),
+        parse=_parse_discord_id("commander_applications"),
         validates=ValidationTarget.TEXT_CHANNEL,
     ),
     SettingDefinition(

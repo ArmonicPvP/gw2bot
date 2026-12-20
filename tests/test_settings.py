@@ -304,6 +304,7 @@ class TestSettingDefinitions:
             "gw2_api_key",
             "discord_oauth_client_secret",
             "web_session_secret",
+            "commander_application_secret",
         }
 
 

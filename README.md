@@ -85,6 +85,7 @@ anyone with `Administrator` (so a bad role value can never lock everyone out).
 | `/settings discord_oauth_client_secret` | unset | OAuth2 client secret. **Encrypted.** |
 | `/settings web_session_secret` | unset | Random secret (32+ characters) that signs web session cookies. Changing it signs everyone out. **Encrypted.** |
 | `/settings web_session_ttl_seconds` | `604800` | How long a web sign-in lasts. Guild membership is re-checked every few minutes regardless. |
+| `/settings commander_application_secret` | unset | Random secret (32+ characters) the [commander application](#commander-applications) form's script sends with each submission. **Encrypted.** |
 
 An excluded raffle account still has its deposits recorded, but earns no
 tickets and cannot be given any with `/raffle addticket`. Removing the
@@ -112,6 +113,7 @@ default.
 | `/settings roles events_page` | `1317638909735342201` | The event statistics dashboard. |
 | `/settings roles event_ping` | unset | Roles events may ping: up to 25 role IDs separated by commas, such as `123456789012345678, 234567890123456789`. Unset, no event pings anyone. |
 | `/settings channels event_ping` | unset | Text channel where events posted into a forum post ping their roles. Unset, they ping inside the post. |
+| `/settings channels commander_applications` | unset | Text channel where submitted [commander applications](#commander-applications) are announced. |
 | `/settings channels raffle_contribution` | `856343628984746014` | Ticket purchases, reward milestones and the six-hourly contribution report. |
 | `/settings channels trial_forum` | `1317206104727621693` | Forum holding Trial applications. Set before its tags. |
 | `/settings channels trial_accepted_tag` | `1317349209619562587` | Tag marking an accepted application. |
@@ -154,6 +156,8 @@ stopping the bot, and turns on as soon as you set it:
   `diag` are skipped. The raffle contribution channel is separate and still
   receives posts.
 - **`WEB_ENABLED=true` without the four web settings:** the site stays off.
+- **No `channels commander_applications` or `commander_application_secret`:**
+  commander application submissions are refused.
 
 ## Discord Setup
 
@@ -467,6 +471,7 @@ mounted under a path such as `/gw2bot/`.
 | `/admin/gold` | Guild bank history | `gold_page` role |
 | `/admin/events` | Event statistics | `events_page` role |
 | `/healthz` | Returns `{"status": "ok", "version": "..."}` | any member |
+| `/api/commander-applications` | Where the application form reports a submission (`POST`) | the form's secret |
 
 The old `/food`, `/roster` and `/gold` addresses redirect to their `/admin`
 pages.
@@ -503,6 +508,65 @@ activity.
 
 Dashboards offer 24h, 7d, 30d and custom ranges (up to 366 days, or 3650 for
 profit), and remember your choice.
+
+### Commander Applications
+
+When someone submits the commander application Google Form, the bot posts
+"📝 A new commander application was submitted." in a channel, with a link
+straight to that response. Only the link is relayed: the answers stay in Google
+Forms, and only the form's editors can open the response. The message pings
+nobody.
+
+It needs the web site running (above), because the form reports each submission
+to `<web_base_url>/api/commander-applications`. To set it up:
+
+1. Set `/settings channels commander_applications` to the channel to post in.
+2. Generate a secret with
+   `python -c "import secrets; print(secrets.token_urlsafe(48))"` and set it
+   with `/settings commander_application_secret`.
+3. Open the form in Google Forms, then **⋮ → Apps Script**. Replace the code with
+   the script below and save it.
+4. Under **Project Settings → Script Properties**, add `GW2BOT_URL` set to
+   `<web_base_url>/api/commander-applications` and `GW2BOT_SECRET` set to the
+   secret from step 2. Keeping them there rather than in the code keeps the
+   secret out of anything copied from the script.
+5. Under **Triggers**, add a trigger: function `relayApplication`, event source
+   **From form**, event type **On form submit**. Approve the permissions it
+   asks for.
+
+```javascript
+function relayApplication(e) {
+  const properties = PropertiesService.getScriptProperties();
+  const form = FormApp.getActiveForm();
+  const link = form.getEditUrl() + "#response=" + e.response.getId();
+  const response = UrlFetchApp.fetch(properties.getProperty("GW2BOT_URL"), {
+    method: "post",
+    contentType: "application/json",
+    headers: {
+      Authorization: "Bearer " + properties.getProperty("GW2BOT_SECRET"),
+    },
+    payload: JSON.stringify({ url: link }),
+    muteHttpExceptions: true,
+  });
+  if (response.getResponseCode() !== 200) {
+    console.error("gw2bot did not relay the application: " +
+      response.getResponseCode());
+  }
+}
+```
+
+Test it with one submission. If the link opens the form's editor but not that
+response, change `"#response=" + e.response.getId()` to `"#responses"`, which
+opens the Responses tab instead; the bot needs no change. Do not use
+`getEditResponseUrl()`: anyone holding that link can change the applicant's
+answers.
+
+The bot only accepts links on `https://docs.google.com/forms/`. It answers
+`200` when the message was posted, `401` for a wrong secret, `400` for a
+missing or wrong link, `404` while the two settings are unset, and `502` when
+Discord refused the message (the bot's log says why). Failed runs are listed
+under **Executions** in Apps Script. To change the secret, set it in both
+places.
 
 ## Development
 

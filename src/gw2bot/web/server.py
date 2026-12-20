@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from collections.abc import Mapping, Sequence
@@ -14,6 +15,7 @@ import discord
 from aiohttp import web
 from sqlalchemy.exc import SQLAlchemyError
 
+from gw2bot.applications import application_link, secret_matches
 from gw2bot.config import Config
 from gw2bot.core.dashboard_ranges import (
     CUSTOM_RANGE,
@@ -182,12 +184,27 @@ LEGACY_DASHBOARD_PATHS: Mapping[str, str] = {
 # shared cache, or by the browser's back/forward cache.
 NO_STORE = "no-store, private"
 
+# Where the commander application form's script reports a submission. It is
+# called by Google rather than by a member, so it proves itself with the
+# configured secret instead of a session.
+COMMANDER_APPLICATION_PATH = "/api/commander-applications"
+# A submission is one short link; anything much larger is not from the form.
+COMMANDER_APPLICATION_MAX_BYTES = 4096
+
 # Paths reachable without a session; everything else is members-only. The
 # site root is public because it holds nothing: it only redirects to
 # /calendar, which asks for the sign-in itself. The old dashboard addresses
-# are public for the same reason.
+# are public for the same reason. The application relay checks its own
+# secret.
 PUBLIC_PATHS = frozenset(
-    {"/", "/login", "/oauth/callback", "/logout", "/favicon.ico"}
+    {
+        "/",
+        "/login",
+        "/oauth/callback",
+        "/logout",
+        "/favicon.ico",
+        COMMANDER_APPLICATION_PATH,
+    }
 ) | frozenset(LEGACY_DASHBOARD_PATHS)
 
 _Handler = Callable[[web.Request], Awaitable[web.StreamResponse]]
@@ -299,6 +316,10 @@ class WebServer:
                 web.post("/logout", self._logout),
                 web.get("/api/me", self._me),
                 web.get("/healthz", self._healthz),
+                web.post(
+                    COMMANDER_APPLICATION_PATH,
+                    self._commander_application,
+                ),
                 web.get("/api/events", self._events),
                 web.get("/admin/food", self._food),
                 web.get("/api/food", self._food_data),
@@ -915,6 +936,67 @@ class WebServer:
         # all is the health: it reads neither the database nor Discord, and
         # the version was read from its stamp once at import.
         return self._json({"status": "ok", "version": __version__})
+
+    async def _commander_application(
+        self,
+        request: web.Request,
+    ) -> web.StreamResponse:
+        # Read off the bot rather than this server's own copy: these two
+        # settings do not rebuild the server when they change.
+        config = self._bot._config
+        secret = config.commander_application_secret
+        if not config.commander_applications_enabled or secret is None:
+            # Answered as if the address did not exist, so an unconfigured
+            # server says nothing about what it could do.
+            LOGGER.debug(
+                "Refused a commander application while the relay is off; "
+                "missing=%s",
+                len(config.missing_commander_application_settings),
+            )
+            return self._json({"error": "not_found"}, status=404)
+        scheme, _, supplied = request.headers.get(
+            "Authorization", ""
+        ).partition(" ")
+        if scheme.lower() != "bearer" or not secret_matches(
+            secret,
+            supplied.strip(),
+        ):
+            LOGGER.info("Refused a commander application without the secret")
+            return self._json({"error": "unauthorized"}, status=401)
+        if (
+            request.content_length is not None
+            and request.content_length > COMMANDER_APPLICATION_MAX_BYTES
+        ):
+            LOGGER.debug(
+                "Refused an oversized commander application; bytes=%s",
+                request.content_length,
+            )
+            return self._json({"error": "too_large"}, status=413)
+        try:
+            body = await request.content.read(
+                COMMANDER_APPLICATION_MAX_BYTES + 1
+            )
+            if len(body) > COMMANDER_APPLICATION_MAX_BYTES:
+                raise ValueError("body too large")
+            payload = json.loads(body)
+        except (ValueError, UnicodeDecodeError):
+            LOGGER.debug("Refused an unreadable commander application")
+            return self._json({"error": "invalid_body"}, status=400)
+        link = (
+            application_link(payload.get("url"))
+            if isinstance(payload, dict)
+            else None
+        )
+        if link is None:
+            LOGGER.debug(
+                "Refused a commander application without a Google Forms link"
+            )
+            return self._json({"error": "invalid_url"}, status=400)
+        if not await self._bot.relay_commander_application(link):
+            # Reported back so the script's own log shows the failure; the
+            # reason is in the bot's log.
+            return self._json({"error": "delivery_failed"}, status=502)
+        return self._json({"status": "relayed"})
 
     async def _profit(self, request: web.Request) -> web.StreamResponse:
         LOGGER.debug("Serving profit dashboard page")
