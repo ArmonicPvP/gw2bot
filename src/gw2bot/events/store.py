@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from gw2bot.core.database import (
     Base,
     EventAutoSignupRecord,
+    EventFillPreferenceRecord,
     EventMenteeOptOutRecord,
     EventOccurrenceRecord,
     EventRecord,
@@ -217,6 +218,7 @@ def _signup_from_record(record: EventSignupRecord) -> EventSignup:
             if record.mentee_requested_at is not None
             else None
         ),
+        fill=record.fill,
     )
 
 
@@ -445,6 +447,7 @@ _PER_EVENT_RECORDS = (
     ("auto_signups", EventAutoSignupRecord),
     ("preferences", EventSignupPreferenceRecord),
     ("mentee_opt_outs", EventMenteeOptOutRecord),
+    ("fill_preferences", EventFillPreferenceRecord),
 )
 
 
@@ -1837,6 +1840,7 @@ class EventStore:
         flex_roles: tuple[EventRole, ...],
         waitlisted: bool,
         now: datetime | None = None,
+        fill: bool = False,
     ) -> EventSignup:
         signed_up_at = now if now is not None else datetime.now(UTC)
         with self._sessions() as session:
@@ -1856,18 +1860,20 @@ class EventStore:
                 flex_roles=_serialize_roles(flex_roles),
                 signed_up_at=_serialize_time(signed_up_at),
                 waitlisted=waitlisted,
+                fill=fill,
             )
             session.add(record)
             session.commit()
             LOGGER.debug(
                 "Added event signup; occurrence_id=%s user_id=%s role=%s "
-                "assigned_role=%s flex_count=%s waitlisted=%s",
+                "assigned_role=%s flex_count=%s waitlisted=%s fill=%s",
                 occurrence_id,
                 discord_user_id,
                 role.value if role is not None else None,
                 assigned_role.value if assigned_role is not None else None,
                 len(flex_roles),
                 waitlisted,
+                fill,
             )
             return _signup_from_record(record)
 
@@ -1897,6 +1903,98 @@ class EventStore:
             removed.waitlisted,
         )
         return removed
+
+    def set_signup_fill(
+        self,
+        occurrence_id: int,
+        discord_user_id: int,
+        fill: bool,
+        now: datetime | None = None,
+    ) -> EventSignup | None:
+        """Make a signup a fill, or a normal one, and return it as stored.
+
+        A member who stops being a fill takes their priority among everyone
+        else from now, as if they had just signed up: otherwise signing up as
+        a fill early would hold a place ahead of members who signed up
+        normally since. Returns None when the member is not signed up.
+        """
+        with self._sessions() as session:
+            record = session.get(
+                EventSignupRecord,
+                (occurrence_id, discord_user_id),
+            )
+            if record is None:
+                return None
+            if record.fill != fill:
+                record.fill = fill
+                if not fill:
+                    record.signed_up_at = _serialize_time(
+                        now if now is not None else datetime.now(UTC)
+                    )
+                session.commit()
+                LOGGER.debug(
+                    "Set signup fill; occurrence_id=%s user_id=%s fill=%s",
+                    occurrence_id,
+                    discord_user_id,
+                    fill,
+                )
+            return _signup_from_record(record)
+
+    def get_fill_preference(
+        self,
+        event_id: int,
+        discord_user_id: int,
+    ) -> bool:
+        """Whether the member asked to be a fill for every run of an event."""
+        with self._sessions() as session:
+            return (
+                session.get(
+                    EventFillPreferenceRecord,
+                    (event_id, discord_user_id),
+                )
+                is not None
+            )
+
+    def set_fill_preference(
+        self,
+        event_id: int,
+        discord_user_id: int,
+        fill: bool,
+    ) -> None:
+        with self._sessions() as session:
+            record = session.get(
+                EventFillPreferenceRecord,
+                (event_id, discord_user_id),
+            )
+            if not fill:
+                if record is not None:
+                    session.delete(record)
+                    session.commit()
+            elif record is None:
+                # As for the mentee opt-out: a row written for an event that
+                # has since been deleted would apply to the next event that
+                # SQLite hands its id to.
+                if session.get(EventRecord, event_id) is None:
+                    LOGGER.debug(
+                        "Skipped a fill preference for a deleted event; "
+                        "event_id=%s user_id=%s",
+                        event_id,
+                        discord_user_id,
+                    )
+                    return
+                session.add(
+                    EventFillPreferenceRecord(
+                        event_id=event_id,
+                        discord_user_id=discord_user_id,
+                    )
+                )
+                session.commit()
+        LOGGER.debug(
+            "Stored a fill preference; event_id=%s user_id=%s fill=%s",
+            event_id,
+            discord_user_id,
+            fill,
+        )
 
     def set_signup_edit_tokens(
         self,

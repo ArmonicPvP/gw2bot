@@ -41,14 +41,13 @@ from gw2bot.events.models import (
     RosterCandidate,
     RosterUpdate,
     available_edit_tokens,
-    can_admit,
-    is_roster_full,
     normalize_stored_roles,
     preferred_role_order,
     rebalance_signups,
+    regular_signups,
     roster_admits,
     seated_candidates,
-    solve_roster,
+    settle_roster,
 )
 from gw2bot.events.posting.channels import (
     _event_guild,
@@ -84,6 +83,8 @@ async def complete_signup(
     role: EventRole | None,
     flex_roles: tuple[EventRole, ...],
     now: datetime | None = None,
+    *,
+    fill: bool = False,
 ) -> EventSignup:
     """Seat one member who signed themselves up, announcing what it moved."""
     signup, _ = await seat_signup(
@@ -94,27 +95,84 @@ async def complete_signup(
         role,
         flex_roles,
         now,
+        fill=fill,
     )
     return signup
 
 
-def _admission_solution(
+def _settlement_changes(
+    before: Sequence[EventSignup],
+    after: Sequence[EventSignup],
+) -> tuple[list[RosterAssignment], RosterUpdate]:
+    """The writes and the announcement that take a roster from one to the other.
+
+    Both are the same members in the same order, as settle_roster returns
+    them. Rows whose seat and role are unchanged produce no write.
+    """
+    assignments: list[RosterAssignment] = []
+    reassigned: list[RoleChange] = []
+    promoted: list[EventSignup] = []
+    demoted: list[EventSignup] = []
+    for old, new in zip(before, after, strict=True):
+        if (
+            old.waitlisted == new.waitlisted
+            and old.assigned_role is new.assigned_role
+        ):
+            continue
+        assignments.append(
+            RosterAssignment(
+                discord_user_id=new.discord_user_id,
+                role=old.role,
+                assigned_role=new.assigned_role,
+                waitlisted=new.waitlisted,
+            )
+        )
+        if old.waitlisted and not new.waitlisted:
+            promoted.append(new)
+        elif not old.waitlisted and new.waitlisted:
+            demoted.append(new)
+        elif (
+            not new.waitlisted
+            and old.assigned_role is not None
+            and new.assigned_role is not None
+        ):
+            reassigned.append(
+                RoleChange(
+                    discord_user_id=new.discord_user_id,
+                    old_role=old.assigned_role,
+                    new_role=new.assigned_role,
+                )
+            )
+    return assignments, RosterUpdate(
+        reassigned=tuple(reassigned),
+        promoted=tuple(promoted),
+        demoted=tuple(demoted),
+    )
+
+
+def _settle_newcomer(
     capacity: CategoryCapacity,
     signups: list[EventSignup],
-    discord_user_id: int,
-    role: EventRole,
-    flex_roles: tuple[EventRole, ...],
-) -> dict[int, EventRole] | None:
-    candidates = seated_candidates(signups)
-    candidates.append(RosterCandidate(
-        discord_user_id=discord_user_id,
-        preferences=preferred_role_order(role, flex_roles),
-    ))
-    return (
-        solve_roster(capacity, candidates)
-        if can_admit(capacity, signups, role, flex_roles)
-        else None
-    )
+    newcomer: EventSignup,
+) -> tuple[EventSignup, list[RosterAssignment], RosterUpdate]:
+    """Where a member not yet stored would sit, and what seating them moves.
+
+    The newcomer is appended after everyone stored, so they carry the lowest
+    priority of their kind: below every other member when they sign up
+    normally, and below every other fill when they are one. Members already
+    seated may be flexed to another of their roles to make room, and fills
+    may be moved to the waitlist for a member who is not one, but nobody
+    else is ever unseated.
+    """
+    settled = settle_roster(capacity, [*signups, newcomer])
+    if settled is None:
+        # Only corrupt data gets here. Nobody already seated is moved over
+        # it; the newcomer waits.
+        return replace(newcomer, assigned_role=None, waitlisted=True), [], (
+            RosterUpdate()
+        )
+    assignments, update = _settlement_changes(signups, settled[:-1])
+    return settled[-1], assignments, update
 
 
 async def seat_signup(
@@ -127,12 +185,16 @@ async def seat_signup(
     now: datetime | None = None,
     *,
     notify: bool = True,
+    fill: bool = False,
 ) -> tuple[EventSignup, RosterUpdate]:
     """Put one member on the roster and report what seating them moved.
 
     A leader adding several members at once wants one announcement rather than
     one per member, so it passes notify=False and merges the updates itself;
     everything else takes the announcement here. Mirrors remove_signup.
+
+    A fill is seated only where nobody else needs the seat; a member who is
+    not one can move fills to the waitlist to make room (see settle_roster).
     """
     # Imported here rather than at module scope: refreshing the post can
     # seed the next occurrence, whose auto-sign-ups come back through this
@@ -191,72 +253,92 @@ async def seat_signup(
                 len(settled_flex),
             )
         role, flex_roles = settled_role, settled_flex
-    assigned_role: EventRole | None = None
-    waitlisted: bool
-    update = RosterUpdate()
-    if event.capacity.has_roles:
-        if role is None:
-            # The check moved the roster before this call refused to seat
-            # anybody, and a call that raises hands its caller no update to
-            # fold, whatever notify says. Announce it here or nowhere.
-            await notify_roster_update(bot, occurrence, checked)
-            raise ValueError("This event requires picking a role.")
-        # The newcomer is appended after the seated members rather than
-        # re-sorted: their signup time is "now", so they carry the lowest
-        # seating priority. Seated members keep their full acceptable sets,
-        # so admission may flex them to another of their roles but can never
-        # unseat them; when even that cannot fit the newcomer, or fits them
-        # only in a seat the roster's missing boons or heals still need, they
-        # are waitlisted.
-        solution = _admission_solution(
-            event.capacity, signups, discord_user_id, role, flex_roles
+    if event.capacity.has_roles and role is None:
+        # The check moved the roster before this call refused to seat
+        # anybody, and a call that raises hands its caller no update to
+        # fold, whatever notify says. Announce it here or nowhere.
+        await notify_roster_update(bot, occurrence, checked)
+        raise ValueError("This event requires picking a role.")
+    # The newcomer is appended after the seated members rather than
+    # re-sorted: their signup time is "now", so they carry the lowest
+    # seating priority of their kind. Seated members keep their full
+    # acceptable sets, so admission may flex them to another of their roles
+    # but never unseats them - except a fill, who gives way to a newcomer
+    # who is not one when no other seat fits them. When even that cannot
+    # fit the newcomer, or fits them only in a seat the roster's missing
+    # boons or heals still need, they are waitlisted.
+    mentee_before = mentee_snapshot(bot, event, occurrence.occurrence_id)
+    seated, assignments, update = _settle_newcomer(
+        event.capacity,
+        signups,
+        EventSignup(
+            occurrence_id=occurrence.occurrence_id,
+            discord_user_id=discord_user_id,
+            role=role,
+            assigned_role=None,
+            flex_roles=flex_roles,
+            signed_up_at=now if now is not None else datetime.now(UTC),
+            waitlisted=True,
+            fill=fill,
+        ),
+    )
+    waitlisted = seated.waitlisted
+    assigned_role = seated.assigned_role
+    # Persist the reshuffle before the new row, and keep both writes
+    # synchronous and adjacent: no concurrent interaction can observe the
+    # half-applied roster, and a crash between the two commits leaves a
+    # roster that still respects every cap (the movers vacated the contested
+    # seats before the newcomer exists) and is re-canonicalised by the next
+    # mutation.
+    #
+    # A store that refuses that write leaves the roster as the check left
+    # it: its departures are committed, and the member is still waiting on a
+    # deferred interaction that only answers a ValueError. Say what the
+    # check moved - nothing else will, and this call hands its caller no
+    # update to fold - and refuse the seating in the one way the flows above
+    # know how to report.
+    try:
+        bot.event_store.apply_roster_assignments(
+            occurrence.occurrence_id,
+            assignments,
         )
-        waitlisted = solution is None
-        if solution is not None:
-            assigned_role = solution[discord_user_id]
-            assignments, changes = _seated_reassignments(signups, solution)
-            # Persist the reshuffle before the new row, and keep both writes
-            # synchronous and adjacent: no concurrent interaction can observe
-            # the half-applied roster, and a crash between the two commits
-            # leaves a roster that still respects every cap (the movers
-            # vacated the contested seats before the newcomer exists) and is
-            # re-canonicalised by the next mutation.
-            #
-            # A store that refuses that write leaves the roster as the check
-            # left it: its departures are committed, and the member is still
-            # waiting on a deferred interaction that only answers a
-            # ValueError. Say what the check moved - nothing else will, and
-            # this call hands its caller no update to fold - and refuse the
-            # seating in the one way the flows above know how to report.
-            try:
-                bot.event_store.apply_roster_assignments(
+    except SQLAlchemyError as exc:
+        LOGGER.error(
+            "Could not re-seat the roster for a signup; "
+            "occurrence_id=%s user_id=%s error_type=%s",
+            occurrence.occurrence_id,
+            discord_user_id,
+            type(exc).__name__,
+        )
+        await notify_roster_update(bot, occurrence, checked)
+        raise ValueError(
+            "The roster could not be updated just now. Try again "
+            "in a moment."
+        ) from exc
+    if update.demoted:
+        # A fill moved to the waitlist hands on the mentee slot if they held
+        # it, and the store has already settled who takes it.
+        update = merge_roster_updates(
+            [
+                update,
+                mentee_movement(
+                    bot,
+                    event,
                     occurrence.occurrence_id,
-                    assignments,
-                )
-            except SQLAlchemyError as exc:
-                LOGGER.error(
-                    "Could not re-seat the roster for a signup; "
-                    "occurrence_id=%s user_id=%s error_type=%s",
-                    occurrence.occurrence_id,
-                    discord_user_id,
-                    type(exc).__name__,
-                )
-                await notify_roster_update(bot, occurrence, checked)
-                raise ValueError(
-                    "The roster could not be updated just now. Try again "
-                    "in a moment."
-                ) from exc
-            update = RosterUpdate(reassigned=tuple(changes))
-    else:
-        waitlisted = is_roster_full(event.capacity, signups)
+                    mentee_before,
+                ),
+            ]
+        )
     LOGGER.debug(
         "Resolved signup seating; occurrence_id=%s user_id=%s "
-        "waitlisted=%s assigned_role=%s reassigned=%s",
+        "waitlisted=%s assigned_role=%s fill=%s reassigned=%s demoted=%s",
         occurrence.occurrence_id,
         discord_user_id,
         waitlisted,
         assigned_role.value if assigned_role is not None else None,
+        fill,
         len(update.reassigned),
+        len(update.demoted),
     )
     # Guarded like the re-seat above it. The reshuffle that made room for
     # this member is committed by now, so what goes out is that as well as
@@ -270,6 +352,7 @@ async def seat_signup(
             assigned_role=assigned_role,
             flex_roles=flex_roles,
             waitlisted=waitlisted,
+            fill=fill,
         )
     except SQLAlchemyError as exc:
         LOGGER.error(
@@ -1492,74 +1575,22 @@ def _resettle_roster(
 ) -> RosterUpdate:
     """Promote fitting waitlisted members and re-canonicalise assignments.
 
-    Runs after a seated member departs. Fully synchronous - callers rely on
-    the store read and every write landing without an intervening await. The
-    waitlist is swept once in FCFS order and each candidate whose addition is
-    feasible (counting seated flexers moving aside) is admitted, except into
-    a seat the roster's missing boons or heals need - that one waits for a
-    later candidate who can cover them. One pass is complete because
-    admitting a member never makes another candidate newly feasible. The
-    final solve then snaps every seated flexer back to the best
-    role their seniority allows, so a member flexed away from their primary
-    pick recovers it as soon as the roster permits.
+    Runs after a seated member departs, an edit, or a member becoming or
+    ceasing to be a fill. Fully synchronous - callers rely on the store read
+    and every write landing without an intervening await. The waitlist is
+    swept once in FCFS order, members who are not fills first, and each
+    candidate whose addition is feasible (counting seated flexers moving
+    aside) is admitted, except into a seat the roster's missing boons or
+    heals need - that one waits for a later candidate who can cover them.
+    A seated fill whose seat a member who is not one has just been given is
+    moved to the waitlist (see settle_roster). The final solve then snaps
+    every seated flexer back to the best role their seniority allows, so a
+    member flexed away from their primary pick recovers it as soon as the
+    roster permits.
     """
     signups = bot.event_store.get_signups(occurrence.occurrence_id)
-    if not event.capacity.has_roles:
-        assignments: list[RosterAssignment] = []
-        promoted: list[EventSignup] = []
-        active = sum(1 for signup in signups if not signup.waitlisted)
-        # An uncapped category (General) has no seat to run out of, so every
-        # waitlisted member is promoted.
-        capacity_total = event.capacity.total
-        for signup in signups:
-            if not signup.waitlisted:
-                continue
-            if capacity_total is not None and active >= capacity_total:
-                break
-            assignments.append(
-                RosterAssignment(
-                    discord_user_id=signup.discord_user_id,
-                    role=signup.role,
-                    assigned_role=None,
-                    waitlisted=False,
-                )
-            )
-            promoted.append(replace(signup, waitlisted=False))
-            active += 1
-        bot.event_store.apply_roster_assignments(
-            occurrence.occurrence_id,
-            assignments,
-        )
-        LOGGER.debug(
-            "Resettled role-less event roster; occurrence_id=%s promoted=%s",
-            occurrence.occurrence_id,
-            len(promoted),
-        )
-        return RosterUpdate(promoted=tuple(promoted))
-    seated = [signup for signup in signups if not signup.waitlisted]
-    waitlisted = sorted(
-        (signup for signup in signups if signup.waitlisted),
-        key=lambda signup: (signup.signed_up_at, signup.discord_user_id),
-    )
-    admitted_ids: set[int] = set()
-    skipped = 0
-    for candidate in waitlisted:
-        if candidate.role is None:
-            # A role-less signup cannot hold a seat in a role-based roster;
-            # left waitlisted, exactly as the pre-solver promotion did.
-            continue
-        if can_admit(
-            event.capacity,
-            seated,
-            candidate.role,
-            candidate.flex_roles,
-        ):
-            seated.append(replace(candidate, waitlisted=False))
-            admitted_ids.add(candidate.discord_user_id)
-        else:
-            skipped += 1
-    solution = solve_roster(event.capacity, seated_candidates(seated))
-    if solution is None:
+    settled = settle_roster(event.capacity, signups)
+    if settled is None:
         # Unreachable with well-formed data: the seated set was feasible when
         # each member was admitted. Never unseat anyone over corrupt state;
         # leave the stored roster untouched.
@@ -1567,52 +1598,24 @@ def _resettle_roster(
             "Roster resettle found seated members infeasible; leaving the "
             "stored roster untouched; occurrence_id=%s seated=%s",
             occurrence.occurrence_id,
-            len(seated),
+            sum(1 for signup in signups if not signup.waitlisted),
         )
         return RosterUpdate()
-    assignments, changes = _seated_reassignments(
-        [
-            signup
-            for signup in seated
-            if signup.discord_user_id not in admitted_ids
-        ],
-        solution,
-    )
-    promoted_signups: list[EventSignup] = []
-    for signup in seated:
-        if signup.discord_user_id not in admitted_ids:
-            continue
-        promoted_signup = replace(
-            signup,
-            assigned_role=solution[signup.discord_user_id],
-            waitlisted=False,
-        )
-        assignments.append(
-            RosterAssignment(
-                discord_user_id=signup.discord_user_id,
-                role=signup.role,
-                assigned_role=promoted_signup.assigned_role,
-                waitlisted=False,
-            )
-        )
-        promoted_signups.append(promoted_signup)
+    assignments, update = _settlement_changes(signups, settled)
     bot.event_store.apply_roster_assignments(
         occurrence.occurrence_id,
         assignments,
     )
     LOGGER.debug(
-        "Resettled event roster; occurrence_id=%s seated=%s "
-        "waitlist_skipped=%s promoted=%s reassigned=%s",
+        "Resettled event roster; occurrence_id=%s seated=%s promoted=%s "
+        "demoted=%s reassigned=%s",
         occurrence.occurrence_id,
-        len(seated),
-        skipped,
-        len(promoted_signups),
-        len(changes),
+        sum(1 for signup in settled if not signup.waitlisted),
+        len(update.promoted),
+        len(update.demoted),
+        len(update.reassigned),
     )
-    return RosterUpdate(
-        reassigned=tuple(changes),
-        promoted=tuple(promoted_signups),
-    )
+    return update
 
 
 async def notify_roster_update(
@@ -1703,11 +1706,22 @@ def merge_roster_updates(
     removed = set(removed_user_ids)
     chains: dict[int, RoleChange] = {}
     promoted: dict[int, EventSignup] = {}
+    demoted: dict[int, EventSignup] = {}
     mentee: EventSignup | None = None
     for update in updates:
         for signup in update.mentee_promoted:
             mentee = signup
+        for signup in update.demoted:
+            # Promoted and moved back down within one batch is no move at
+            # all; seated, moved down, is one.
+            if promoted.pop(signup.discord_user_id, None) is None:
+                demoted[signup.discord_user_id] = signup
+            chains.pop(signup.discord_user_id, None)
         for signup in update.promoted:
+            # Moved down and back up within one batch leaves them seated as
+            # they were, give or take a role.
+            if demoted.pop(signup.discord_user_id, None) is not None:
+                continue
             promoted[signup.discord_user_id] = signup
         for change in update.reassigned:
             promoted_signup = promoted.get(change.discord_user_id)
@@ -1744,6 +1758,11 @@ def merge_roster_updates(
             if mentee is not None and mentee.discord_user_id not in removed
             else ()
         ),
+        demoted=tuple(
+            signup
+            for user_id, signup in demoted.items()
+            if user_id not in removed
+        ),
     )
 
 
@@ -1776,6 +1795,11 @@ def _without_member(update: RosterUpdate, discord_user_id: int) -> RosterUpdate:
         # member waiting for the mentee slot hands it to them, and the
         # summary the editor sees is about their roles, not the slot.
         mentee_promoted=update.mentee_promoted,
+        demoted=tuple(
+            signup
+            for signup in update.demoted
+            if signup.discord_user_id != discord_user_id
+        ),
     )
 
 
@@ -2078,9 +2102,13 @@ async def apply_signup_edit(
         raise ValueError(signup_edit_limit_message(tokens))
     keeps_seat = current.waitlisted is False
     if keeps_seat:
+        # A member who is not a fill can take a seat from a fill, so only
+        # the others who are not fills stand in the way of their edit.
         others = [
             candidate.preferences
-            for candidate in seated_candidates(signups)
+            for candidate in seated_candidates(
+                signups if current.fill else regular_signups(signups)
+            )
             if candidate.discord_user_id != discord_user_id
         ]
         keeps_seat = roster_admits(
@@ -2265,6 +2293,7 @@ def apply_auto_signups(
             entry.discord_user_id,
             signup_role,
             signup_flex_roles,
+            fill=series_fill(bot, event, entry.discord_user_id),
         )
         applied += 1
     LOGGER.debug(
@@ -2284,37 +2313,58 @@ def _seat_on_unseen_roster(
     discord_user_id: int,
     role: EventRole | None,
     flex_roles: tuple[EventRole, ...],
+    *,
+    fill: bool = False,
 ) -> EventSignup:
     """Seat one member on a roster nobody has seen yet, without a word.
 
     Same admission as a live signup: earlier entries may be flexed aside to
-    fit this one, but are never unseated, and the seats the missing boons or
+    fit this one, and fills moved to the waitlist for a member who is not
+    one, but nobody else is unseated, and the seats the missing boons or
     heals need are held for them. The roster is freshly seeded or not posted
     at all, so the reshuffle happens silently and no membership check runs.
     The roles are expected settled against the event's category already.
     """
-    assigned_role: EventRole | None = None
-    if event.capacity.has_roles and role is not None:
-        solution = _admission_solution(
-            event.capacity, signups, discord_user_id, role, flex_roles
+    if event.capacity.has_roles and role is None:
+        # Unreachable from the callers, which skip or refuse a role-less
+        # signup on a role-based event. Should one arrive, it waits: a
+        # role-based roster has no seat for it, which is also why waitlist
+        # promotion passes one over.
+        return bot.event_store.add_signup(
+            occurrence_id=occurrence.occurrence_id,
+            discord_user_id=discord_user_id,
+            role=role,
+            assigned_role=None,
+            flex_roles=flex_roles,
+            waitlisted=True,
+            fill=fill,
         )
-        waitlisted = solution is None
-        if solution is not None:
-            assigned_role = solution[discord_user_id]
-            assignments, _ = _seated_reassignments(signups, solution)
-            bot.event_store.apply_roster_assignments(
-                occurrence.occurrence_id,
-                assignments,
-            )
-    else:
-        waitlisted = is_roster_full(event.capacity, signups)
+    seated, assignments, _ = _settle_newcomer(
+        event.capacity,
+        signups,
+        EventSignup(
+            occurrence_id=occurrence.occurrence_id,
+            discord_user_id=discord_user_id,
+            role=role,
+            assigned_role=None,
+            flex_roles=flex_roles,
+            signed_up_at=datetime.now(UTC),
+            waitlisted=True,
+            fill=fill,
+        ),
+    )
+    bot.event_store.apply_roster_assignments(
+        occurrence.occurrence_id,
+        assignments,
+    )
     return bot.event_store.add_signup(
         occurrence_id=occurrence.occurrence_id,
         discord_user_id=discord_user_id,
         role=role,
-        assigned_role=assigned_role,
+        assigned_role=seated.assigned_role,
         flex_roles=flex_roles,
-        waitlisted=waitlisted,
+        waitlisted=seated.waitlisted,
+        fill=fill,
     )
 
 
@@ -2380,6 +2430,198 @@ def seat_event_leader(
         signup.waitlisted,
         repeats,
     )
+    return signup
+
+
+def series_fill(bot: Gw2Bot, event: Event, discord_user_id: int) -> bool:
+    """Whether a member signs up for this event as a fill unless told otherwise.
+
+    Only a repeating event has runs for "every run" to cover, so a stored
+    choice on an event that has stopped repeating is inert, the same as
+    remembered roles and automatic sign-up.
+    """
+    return (
+        event.repeat_frequency is not RepeatFrequency.NONE
+        and bot.event_store.get_fill_preference(
+            event.event_id,
+            discord_user_id,
+        )
+    )
+
+
+FILL_ENDED_MESSAGE = (
+    "This event has already ended, so your signup can no longer be changed."
+)
+
+
+async def change_signup_fill(
+    bot: Gw2Bot,
+    event: Event,
+    occurrence: EventOccurrence,
+    discord_user_id: int,
+    fill: bool,
+    *,
+    spend_edit_token: bool = True,
+    now: datetime | None = None,
+) -> EventSignup | None:
+    """Make a member's signup on one run a fill, or a normal one again.
+
+    Returns the signup as it settled, or None when the member is not signed
+    up for that run. Becoming a fill can cost the member their seat when a
+    member who is not one is waiting for it; ceasing to be one can move
+    fills to the waitlist, and takes the member's priority from now (see
+    EventStore.set_signup_fill). Either moves the roster, so the change is
+    rate limited like an edit, and announced in the thread when the run is
+    posted. A run nobody has seen yet is changed silently.
+
+    Raises ValueError, with a message for the member, when the run has ended
+    or the member is out of edits.
+    """
+    from gw2bot.events.posting.messages import (
+        refresh_occurrence_message,
+    )
+
+    current_time = now if now is not None else datetime.now(UTC)
+    if occurrence_finished(event, occurrence, current_time):
+        raise ValueError(FILL_ENDED_MESSAGE)
+    current = bot.event_store.get_signup(
+        occurrence.occurrence_id,
+        discord_user_id,
+    )
+    if current is None or current.fill == fill:
+        return current
+    tokens = available_edit_tokens(current, current_time)
+    if spend_edit_token and tokens < 1.0:
+        LOGGER.debug(
+            "Refused a fill change over the rate limit; occurrence_id=%s "
+            "user_id=%s tokens=%.2f",
+            occurrence.occurrence_id,
+            discord_user_id,
+            tokens,
+        )
+        raise ValueError(signup_edit_limit_message(tokens))
+    # The flag, the token and the resettle are synchronous store writes kept
+    # adjacent, so no concurrent interaction sees the member's new standing
+    # before the roster has settled around it.
+    mentee_before = mentee_snapshot(bot, event, occurrence.occurrence_id)
+    bot.event_store.set_signup_fill(
+        occurrence.occurrence_id,
+        discord_user_id,
+        fill,
+        current_time,
+    )
+    if spend_edit_token:
+        bot.event_store.set_signup_edit_tokens(
+            occurrence.occurrence_id,
+            discord_user_id,
+            tokens - 1.0,
+            current_time,
+        )
+    update = RosterUpdate()
+    try:
+        update = _resettle_roster(bot, event, occurrence)
+    except SQLAlchemyError as exc:
+        # The change stands; the next roster change settles the seats.
+        LOGGER.error(
+            "Could not re-seat the roster after a fill change; the change "
+            "stands; occurrence_id=%s user_id=%s error_type=%s",
+            occurrence.occurrence_id,
+            discord_user_id,
+            type(exc).__name__,
+        )
+    update = merge_roster_updates(
+        [
+            update,
+            mentee_movement(
+                bot,
+                event,
+                occurrence.occurrence_id,
+                mentee_before,
+            ),
+        ]
+    )
+    updated = bot.event_store.get_signup(
+        occurrence.occurrence_id,
+        discord_user_id,
+    )
+    LOGGER.debug(
+        "Changed a signup's fill; occurrence_id=%s user_id=%s fill=%s "
+        "waitlisted=%s promoted=%s demoted=%s reassigned=%s",
+        occurrence.occurrence_id,
+        discord_user_id,
+        fill,
+        updated.waitlisted if updated is not None else None,
+        len(update.promoted),
+        len(update.demoted),
+        len(update.reassigned),
+    )
+    if occurrence.message_id is not None:
+        # The member hears their own outcome in their reply; the thread
+        # hears about everyone else it moved.
+        await notify_roster_update(
+            bot,
+            occurrence,
+            _without_member(update, discord_user_id),
+        )
+        await refresh_occurrence_message(bot, event, occurrence)
+    return updated
+
+
+async def apply_fill_choice(
+    bot: Gw2Bot,
+    event: Event,
+    occurrence: EventOccurrence,
+    discord_user_id: int,
+    fill: bool,
+    *,
+    every_run: bool,
+    now: datetime | None = None,
+) -> EventSignup | None:
+    """Store a member's fill choice for one run or for every run of an event.
+
+    The run it was made on changes first, and is the signup returned (None
+    when the member is not signed up for it). Only then, for every run, is
+    the choice stored for the series and carried onto the member's signups
+    on its later runs - without costing them edits, since they made one
+    choice. Raises ValueError like change_signup_fill, before anything is
+    stored.
+    """
+    current_time = now if now is not None else datetime.now(UTC)
+    signup = await change_signup_fill(
+        bot,
+        event,
+        occurrence,
+        discord_user_id,
+        fill,
+        now=current_time,
+    )
+    if not every_run:
+        return signup
+    bot.event_store.set_fill_preference(
+        event.event_id,
+        discord_user_id,
+        fill,
+    )
+    for later in bot.event_store.get_event_occurrences(event.event_id):
+        if (
+            later.start_time <= occurrence.start_time
+            or later.status is EventStatus.OVER
+        ):
+            continue
+        try:
+            await change_signup_fill(
+                bot,
+                event,
+                later,
+                discord_user_id,
+                fill,
+                spend_edit_token=False,
+                now=current_time,
+            )
+        except ValueError:
+            # A later run that has somehow ended already has nothing to
+            # change; the rest still do.
+            continue
     return signup
 
 

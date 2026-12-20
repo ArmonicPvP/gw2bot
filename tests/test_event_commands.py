@@ -72,6 +72,7 @@ from gw2bot.events.views import (
     EventScheduleModal,
     EventSignOutButton,
     EventSignUpButton,
+    FillScopeView,
     FlexRolesSelect,
     LeaderFlexRolesView,
     LeaderHandoverView,
@@ -3950,6 +3951,121 @@ class TestRememberedRolesPerEvent:
         assert kwargs["view"] is None
 
 
+class TestFillSettings:
+    def buttons(self, view: Any) -> dict[str, discord.ui.Button[Any]]:
+        return {
+            item.label: item
+            for item in view.children
+            if isinstance(item, discord.ui.Button) and item.label is not None
+        }
+
+    def make_interaction(self) -> Any:
+        interaction = make_interaction(message=ephemeral_message())
+        interaction.response.is_done = MagicMock(return_value=False)
+        interaction.edit_original_response = AsyncMock()
+        return interaction
+
+    def sign_up(self, store: EventStore, occurrence: Any) -> None:
+        store.add_signup(
+            occurrence_id=occurrence.occurrence_id,
+            discord_user_id=42,
+            role=EventRole.QUICKNESS_HEAL,
+            assigned_role=EventRole.QUICKNESS_HEAL,
+            flex_roles=(),
+            waitlisted=False,
+        )
+
+    async def test_a_one_off_event_makes_the_signup_a_fill_at_once(
+        self,
+        fake_bot: Any,
+        store: EventStore,
+    ) -> None:
+        event, occurrence = make_posted_edit_event(store)
+        self.sign_up(store, occurrence)
+        view = SignupSettingsView(fake_bot, event, occurrence, 42)
+        interaction = self.make_interaction()
+
+        await self.buttons(view)["Be a fill"].callback(interaction)
+
+        signup = store.get_signup(occurrence.occurrence_id, 42)
+        assert signup is not None and signup.fill
+        kwargs = interaction.edit_original_response.await_args.kwargs
+        assert "Fill for this run: **yes**" in kwargs["content"]
+        assert "You are now a fill for this run" in kwargs["content"]
+        assert "Stop being a fill" in self.buttons(kwargs["view"])
+
+    async def test_a_repeating_event_asks_whether_every_run_is_meant(
+        self,
+        fake_bot: Any,
+        store: EventStore,
+    ) -> None:
+        event, occurrence = make_posted_edit_event(
+            store,
+            repeat_frequency=RepeatFrequency.DAILY,
+        )
+        self.sign_up(store, occurrence)
+        view = SignupSettingsView(fake_bot, event, occurrence, 42)
+        interaction = self.make_interaction()
+
+        await self.buttons(view)["Be a fill"].callback(interaction)
+
+        kwargs = interaction.response.edit_message.await_args.kwargs
+        assert "only this run, or for every run" in kwargs["content"]
+        scope = kwargs["view"]
+        assert isinstance(scope, FillScopeView)
+        answer = self.make_interaction()
+
+        await self.buttons(scope)["Every run"].callback(answer)
+
+        assert store.get_fill_preference(event.event_id, 42)
+        signup = store.get_signup(occurrence.occurrence_id, 42)
+        assert signup is not None and signup.fill
+        content = answer.edit_original_response.await_args.kwargs["content"]
+        assert "Fill for every run of this event: **on**" in content
+
+    async def test_stopping_for_this_run_keeps_the_series_choice(
+        self,
+        fake_bot: Any,
+        store: EventStore,
+    ) -> None:
+        event, occurrence = make_posted_edit_event(
+            store,
+            repeat_frequency=RepeatFrequency.DAILY,
+        )
+        self.sign_up(store, occurrence)
+        store.set_signup_fill(occurrence.occurrence_id, 42, True)
+        store.set_fill_preference(event.event_id, 42, True)
+        view = SignupSettingsView(fake_bot, event, occurrence, 42)
+        interaction = self.make_interaction()
+
+        await self.buttons(view)["Stop being a fill"].callback(interaction)
+        scope = interaction.response.edit_message.await_args.kwargs["view"]
+        await self.buttons(scope)["Only this run"].callback(
+            self.make_interaction()
+        )
+
+        signup = store.get_signup(occurrence.occurrence_id, 42)
+        assert signup is not None and not signup.fill
+        assert store.get_fill_preference(event.event_id, 42)
+
+    async def test_a_member_not_signed_up_signs_up_as_a_fill(
+        self,
+        fake_bot: Any,
+        store: EventStore,
+    ) -> None:
+        event, occurrence = make_posted_edit_event(store)
+        view = SignupSettingsView(fake_bot, event, occurrence, 42)
+        interaction = self.make_interaction()
+
+        await self.buttons(view)["Be a fill"].callback(interaction)
+
+        kwargs = interaction.response.send_message.await_args.kwargs
+        picker = kwargs["view"]
+        assert isinstance(picker, RolePickView)
+        assert picker._flow.fill
+        assert store.get_signup(occurrence.occurrence_id, 42) is None
+
+
 class TestEditSignupFlow:
     def make_signed_up_event(
         self,
@@ -4645,6 +4761,7 @@ class TestSignupViews:
                 waitlisted=False,
                 assigned_role=EventRole.ALACRITY_DPS,
                 role=EventRole.QUICKNESS_DPS,
+                fill=False,
             )  # type: ignore[arg-type]
         )
 
@@ -4657,6 +4774,7 @@ class TestSignupViews:
                 waitlisted=True,
                 assigned_role=None,
                 role=EventRole.DPS,
+                fill=False,
             )  # type: ignore[arg-type]
         )
 
@@ -4671,6 +4789,7 @@ class TestSignupViews:
                 waitlisted=True,
                 assigned_role=None,
                 role=None,
+                fill=False,
             )  # type: ignore[arg-type]
         )
 

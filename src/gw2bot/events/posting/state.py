@@ -18,6 +18,7 @@ from gw2bot.events.models import (
     EventStatus,
     RepeatFrequency,
     is_roster_full,
+    regular_signups,
 )
 
 if TYPE_CHECKING:
@@ -64,7 +65,9 @@ def occurrence_status(
         occurrence.start_time,
         event.duration_minutes,
         current_time,
-        is_roster_full(event.capacity, signups),
+        # Fills give their seats up to anyone else who signs up, so a roster
+        # they fill out still has room and reads as open.
+        is_roster_full(event.capacity, regular_signups(signups)),
     )
 
 

@@ -78,6 +78,9 @@ MENTEE_WAITLIST_SHOWN = 5
 # Marks a waitlisted member, both as the Waitlist section header and as the
 # prefix on a waitlisted entry listed under its Healer/DPS section.
 WAITLIST_EMOJI = "⌛️"
+# Follows the mention of a member who signed up as a fill, wherever the post
+# lists them, so nobody mistakes their seat for one that is settled.
+FILL_MARKER = "(fill)"
 # The largest role-less squad still listed in a single column of participants.
 # A ten-seat roster stays short enough to read down one column; a larger one
 # (World vs. World and Open World at fifty, or an uncapped General roster that
@@ -444,6 +447,11 @@ def roster_update_messages(update: RosterUpdate) -> list[str]:
         lines.append(
             f"└ <@{signup.discord_user_id}> moved up from the waitlist{seat}"
         )
+    for signup in update.demoted:
+        lines.append(
+            f"└ <@{signup.discord_user_id}> {FILL_MARKER} moved to the "
+            "waitlist to make room"
+        )
     for signup in update.mentee_promoted:
         lines.append(
             f"└ <@{signup.discord_user_id}> moved up from the mentee waitlist "
@@ -580,10 +588,15 @@ def _add_two_column_field(
         )
 
 
+def _mention(signup: EventSignup) -> str:
+    mention = f"<@{signup.discord_user_id}>"
+    return f"{mention} {FILL_MARKER}" if signup.fill else mention
+
+
 def _member_line(signup: EventSignup) -> str:
     role = signup.assigned_role or signup.role
     emoji = f"{ROLE_EMOJI[role]} " if role is not None else ""
-    return f"└ {emoji}<@{signup.discord_user_id}>"
+    return f"└ {emoji}{_mention(signup)}"
 
 
 def _waitlisted_member_line(signup: EventSignup) -> str:
@@ -593,7 +606,7 @@ def _waitlisted_member_line(signup: EventSignup) -> str:
     # members listed above without consulting the separate Waitlist section.
     role = signup.assigned_role or signup.role
     emoji = f"{ROLE_EMOJI[role]} " if role is not None else ""
-    return f"└ {WAITLIST_EMOJI} {emoji}<@{signup.discord_user_id}>"
+    return f"└ {WAITLIST_EMOJI} {emoji}{_mention(signup)}"
 
 
 def _mentee_lines(signups: list[EventSignup]) -> list[str]:
@@ -624,7 +637,7 @@ def _role_group_lines(signups: list[EventSignup]) -> list[str]:
         roles = tuple(role for role in (signup.role,) if role is not None)
         roles += signup.flex_roles
         described = format_role_groups(roles)
-        lines.append(f"<@{signup.discord_user_id}>")
+        lines.append(_mention(signup))
         lines.append(f"└ {described}" if described else "└ Participant")
     return lines
 

@@ -85,6 +85,7 @@ from gw2bot.events.views.signup import (
     EventSettingsButton as EventSettingsButton,
     EventSignOutButton as EventSignOutButton,
     EventSignUpButton as EventSignUpButton,
+    FillScopeView as FillScopeView,
     FlexRolesSelect as FlexRolesSelect,
     FlexRolesView as FlexRolesView,
     LeaderHandoverSelect as LeaderHandoverSelect,

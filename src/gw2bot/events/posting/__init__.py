@@ -33,8 +33,11 @@ from gw2bot.events.posting.roster import (
     AutoSignupDisableResult as AutoSignupDisableResult,
     RosterUnreadable as RosterUnreadable,
     SignupEditResult as SignupEditResult,
+    FILL_ENDED_MESSAGE as FILL_ENDED_MESSAGE,
     apply_auto_signups as apply_auto_signups,
+    apply_fill_choice as apply_fill_choice,
     apply_signup_edit as apply_signup_edit,
+    change_signup_fill as change_signup_fill,
     check_roster_membership as check_roster_membership,
     complete_signup as complete_signup,
     departed_roster_members as departed_roster_members,
@@ -48,6 +51,7 @@ from gw2bot.events.posting.roster import (
     remove_signup as remove_signup,
     seat_event_leader as seat_event_leader,
     seat_signup as seat_signup,
+    series_fill as series_fill,
     set_mentee_request as set_mentee_request,
 )
 from gw2bot.events.posting.state import (

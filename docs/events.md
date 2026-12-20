@@ -86,9 +86,16 @@ with the code that reads them. That is what turned the roster and message
 layers from mutually recursive into ordered - they only ever wanted the
 predicate, not the module it used to sit in.
 
-`posting/roster.py` shares the pure `_admission_solution` between live
-signups and unpublished rosters; membership checks, writes and notifications
-remain with their callers. Signup edits use `_write_signup_edit` to spend
+Who sits where is decided in one place: `models.settle_roster`. Members who
+are not fills are seated first and never unseated; fills take what is left,
+and a seated fill whose seat a member needs is flexed elsewhere or moved to
+the waitlist (`RosterUpdate.demoted`). `posting/roster.py` runs it through
+`_settle_newcomer` for live signups and unpublished rosters, and through
+`_resettle_roster` after a departure, an edit, or `change_signup_fill`;
+membership checks, writes and notifications remain with their callers. A
+member's "fill for every run" choice is the per-event
+`gw2_event_fill_preferences` row, carried by deletion snapshots like the
+other per-event settings. Signup edits use `_write_signup_edit` to spend
 and, when needed, refund a token, `_read_edited_signup` to describe the saved
 result even if its read-back fails, and `_sync_auto_signup_roles` to carry
 the new roles into future runs. A failure after the declaration is saved

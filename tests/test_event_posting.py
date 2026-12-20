@@ -39,13 +39,17 @@ from gw2bot.events.models import (
     preferred_role_order,
     roster_admits,
     roster_shortfall,
+    rebalance_signups,
     seated_candidates,
+    settle_roster,
     solve_roster,
     supported_roles,
 )
 from gw2bot.events.posting import (
     RosterUnreadable,
     apply_auto_signups,
+    apply_fill_choice,
+    change_signup_fill,
     apply_signup_edit,
     cancel_occurrence,
     check_roster_membership,
@@ -10730,3 +10734,357 @@ class TestMenteePromotionAnnouncements:
         assert merge_roster_updates(
             [RosterUpdate(mentee_promoted=(mentee(12),))]
         ).has_changes
+
+
+def make_fill(
+    user_id: int,
+    role: EventRole | None,
+    assigned_role: EventRole | None = None,
+    flex_roles: tuple[EventRole, ...] = (),
+    waitlisted: bool = False,
+    signed_up_at: datetime = START,
+) -> EventSignup:
+    return replace(
+        make_signup(
+            user_id,
+            role,
+            assigned_role,
+            flex_roles,
+            waitlisted,
+            signed_up_at,
+        ),
+        fill=True,
+    )
+
+
+def seats(signups: Sequence[EventSignup] | None) -> dict[int, Any]:
+    assert signups is not None
+    return {
+        signup.discord_user_id: (
+            "waitlist" if signup.waitlisted else signup.assigned_role
+        )
+        for signup in signups
+    }
+
+
+class TestSettleRosterWithFills:
+    def test_a_member_takes_the_seat_of_a_fill_with_nowhere_else_to_go(
+        self,
+    ) -> None:
+        settled = settle_roster(
+            FRACTAL_CAPACITY,
+            [
+                make_fill(1, EventRole.QUICKNESS_HEAL, EventRole.QUICKNESS_HEAL),
+                make_signup(2, EventRole.QUICKNESS_HEAL, waitlisted=True),
+            ],
+        )
+
+        assert seats(settled) == {1: "waitlist", 2: EventRole.QUICKNESS_HEAL}
+
+    def test_a_fill_who_can_flex_moves_seat_instead(self) -> None:
+        settled = settle_roster(
+            FRACTAL_CAPACITY,
+            [
+                make_fill(
+                    1,
+                    EventRole.QUICKNESS_HEAL,
+                    EventRole.QUICKNESS_HEAL,
+                    (EventRole.ALACRITY_DPS,),
+                ),
+                make_signup(2, EventRole.QUICKNESS_HEAL, waitlisted=True),
+            ],
+        )
+
+        assert seats(settled) == {
+            1: EventRole.ALACRITY_DPS,
+            2: EventRole.QUICKNESS_HEAL,
+        }
+
+    def test_a_fill_never_takes_a_seat_from_a_member(self) -> None:
+        settled = settle_roster(
+            FRACTAL_CAPACITY,
+            [
+                make_signup(1, EventRole.QUICKNESS_HEAL, EventRole.QUICKNESS_HEAL),
+                make_fill(2, EventRole.QUICKNESS_HEAL, waitlisted=True),
+            ],
+        )
+
+        assert seats(settled) == {1: EventRole.QUICKNESS_HEAL, 2: "waitlist"}
+
+    def test_a_member_on_the_waitlist_goes_ahead_of_an_earlier_fill(
+        self,
+    ) -> None:
+        settled = settle_roster(
+            FRACTAL_CAPACITY,
+            [
+                make_fill(1, EventRole.QUICKNESS_HEAL, waitlisted=True),
+                make_signup(
+                    2,
+                    EventRole.QUICKNESS_HEAL,
+                    waitlisted=True,
+                    signed_up_at=START + timedelta(minutes=1),
+                ),
+            ],
+        )
+
+        assert seats(settled) == {1: "waitlist", 2: EventRole.QUICKNESS_HEAL}
+
+    def test_a_headcount_roster_moves_its_latest_fill_down(self) -> None:
+        story = CATEGORY_CAPACITIES[EventCategory.STORY]
+        fills = [
+            make_fill(user_id, None, signed_up_at=START + timedelta(minutes=user_id))
+            for user_id in range(1, 6)
+        ]
+
+        settled = settle_roster(
+            story,
+            [*fills, make_signup(9, None, waitlisted=True)],
+        )
+
+        assert seats(settled) == {
+            1: None,
+            2: None,
+            3: None,
+            4: None,
+            5: "waitlist",
+            9: None,
+        }
+
+    def test_a_category_change_seats_fills_after_everyone_else(self) -> None:
+        reseated = rebalance_signups(
+            FRACTAL_CAPACITY,
+            [
+                make_fill(1, EventRole.QUICKNESS_HEAL, EventRole.QUICKNESS_HEAL),
+                make_signup(
+                    2,
+                    EventRole.QUICKNESS_HEAL,
+                    waitlisted=True,
+                    signed_up_at=START + timedelta(minutes=1),
+                ),
+            ],
+        )
+
+        assert seats(reseated)[2] is EventRole.QUICKNESS_HEAL
+        # Widened with the DPS fallback a category change gives everyone.
+        assert seats(reseated)[1] is EventRole.DPS
+
+
+class TestFillSignups:
+    async def test_a_member_signing_up_moves_a_fill_to_the_waitlist(
+        self,
+        bot: Any,
+        store: EventStore,
+        channel: FakeChannel,
+    ) -> None:
+        event, occurrence = await post_new_event(bot, store)
+        fill = await complete_signup(
+            bot, event, occurrence, 11, EventRole.QUICKNESS_HEAL, (), fill=True
+        )
+        assert fill.fill and not fill.waitlisted
+        channel.thread.send.reset_mock()
+
+        member = await complete_signup(
+            bot, event, occurrence, 12, EventRole.QUICKNESS_HEAL, ()
+        )
+
+        assert member.assigned_role is EventRole.QUICKNESS_HEAL
+        moved = store.get_signup(occurrence.occurrence_id, 11)
+        assert moved is not None and moved.waitlisted and moved.fill
+        sent = " ".join(
+            str(call.args[0]) for call in channel.thread.send.await_args_list
+        )
+        assert "<@11> (fill) moved to the waitlist" in sent
+
+    async def test_a_fill_signing_up_waits_behind_a_full_roster(
+        self,
+        bot: Any,
+        store: EventStore,
+    ) -> None:
+        event, occurrence = await post_new_event(bot, store)
+        await complete_signup(
+            bot, event, occurrence, 11, EventRole.QUICKNESS_HEAL, ()
+        )
+
+        fill = await complete_signup(
+            bot, event, occurrence, 12, EventRole.QUICKNESS_HEAL, (), fill=True
+        )
+
+        assert fill.waitlisted
+        kept = store.get_signup(occurrence.occurrence_id, 11)
+        assert kept is not None and not kept.waitlisted
+
+    async def test_becoming_a_fill_gives_the_seat_to_a_waiting_member(
+        self,
+        bot: Any,
+        store: EventStore,
+    ) -> None:
+        event, occurrence = await post_new_event(bot, store)
+        await complete_signup(
+            bot, event, occurrence, 11, EventRole.QUICKNESS_HEAL, ()
+        )
+        await complete_signup(
+            bot, event, occurrence, 12, EventRole.QUICKNESS_HEAL, ()
+        )
+
+        changed = await change_signup_fill(
+            bot, event, occurrence, 11, True, now=BEFORE_START
+        )
+
+        assert changed is not None and changed.fill and changed.waitlisted
+        promoted = store.get_signup(occurrence.occurrence_id, 12)
+        assert promoted is not None
+        assert promoted.assigned_role is EventRole.QUICKNESS_HEAL
+
+    async def test_stopping_being_a_fill_outranks_the_remaining_fills(
+        self,
+        bot: Any,
+        store: EventStore,
+    ) -> None:
+        event, occurrence = await post_new_event(bot, store)
+        await complete_signup(
+            bot, event, occurrence, 11, EventRole.QUICKNESS_HEAL, (), fill=True
+        )
+        await complete_signup(
+            bot, event, occurrence, 12, EventRole.QUICKNESS_HEAL, (), fill=True
+        )
+
+        changed = await change_signup_fill(
+            bot, event, occurrence, 12, False, now=BEFORE_START
+        )
+
+        assert changed is not None and not changed.fill
+        assert changed.assigned_role is EventRole.QUICKNESS_HEAL
+        # Priority among everyone else counts from the change.
+        assert changed.signed_up_at == BEFORE_START
+        bumped = store.get_signup(occurrence.occurrence_id, 11)
+        assert bumped is not None and bumped.waitlisted
+
+    async def test_changing_fill_costs_an_edit(
+        self,
+        bot: Any,
+        store: EventStore,
+    ) -> None:
+        event, occurrence = await post_new_event(bot, store)
+        await complete_signup(
+            bot, event, occurrence, 11, EventRole.QUICKNESS_HEAL, ()
+        )
+        store.set_signup_edit_tokens(
+            occurrence.occurrence_id, 11, 0.0, BEFORE_START
+        )
+
+        with pytest.raises(ValueError):
+            await change_signup_fill(
+                bot, event, occurrence, 11, True, now=BEFORE_START
+            )
+        unchanged = store.get_signup(occurrence.occurrence_id, 11)
+        assert unchanged is not None and not unchanged.fill
+
+    def test_a_roster_filled_out_by_fills_still_reads_open(
+        self,
+        store: EventStore,
+    ) -> None:
+        event = create_event(store)
+        occurrence = store.create_occurrence(event.event_id, event.start_time)
+        roles = (
+            EventRole.QUICKNESS_HEAL,
+            EventRole.ALACRITY_DPS,
+            EventRole.DPS,
+            EventRole.DPS,
+            EventRole.DPS,
+        )
+        members = [
+            make_signup(user_id, role, role)
+            for user_id, role in enumerate(roles, start=1)
+        ]
+        fills = [replace(signup, fill=True) for signup in members]
+
+        assert (
+            occurrence_status(event, occurrence, members, BEFORE_START)
+            is EventStatus.FULL
+        )
+        assert (
+            occurrence_status(event, occurrence, fills, BEFORE_START)
+            is EventStatus.OPEN
+        )
+
+    async def test_every_run_carries_into_later_automatic_signups(
+        self,
+        bot: Any,
+        store: EventStore,
+    ) -> None:
+        event, occurrence = await post_new_event(
+            bot,
+            store,
+            repeat_frequency=RepeatFrequency.WEEKLY,
+            repeat_days=(5,),
+        )
+        await complete_signup(
+            bot, event, occurrence, 11, EventRole.QUICKNESS_HEAL, ()
+        )
+        store.set_auto_signup(
+            event.event_id,
+            11,
+            AutoSignupChoice.YES,
+            EventRole.QUICKNESS_HEAL,
+            (),
+        )
+
+        changed = await apply_fill_choice(
+            bot, event, occurrence, 11, True, every_run=True, now=BEFORE_START
+        )
+
+        assert changed is not None and changed.fill
+        assert store.get_fill_preference(event.event_id, 11)
+        later = store.create_occurrence(
+            event.event_id,
+            event.start_time + timedelta(days=7),
+        )
+        apply_auto_signups(bot, event, later)
+        seeded = store.get_signup(later.occurrence_id, 11)
+        assert seeded is not None and seeded.fill
+
+    async def test_only_this_run_leaves_the_series_alone(
+        self,
+        bot: Any,
+        store: EventStore,
+    ) -> None:
+        event, occurrence = await post_new_event(
+            bot,
+            store,
+            repeat_frequency=RepeatFrequency.WEEKLY,
+            repeat_days=(5,),
+        )
+        await complete_signup(
+            bot, event, occurrence, 11, EventRole.QUICKNESS_HEAL, ()
+        )
+
+        await apply_fill_choice(
+            bot, event, occurrence, 11, True, every_run=False, now=BEFORE_START
+        )
+
+        assert not store.get_fill_preference(event.event_id, 11)
+
+    def test_a_fill_moved_down_and_back_up_in_one_batch_is_no_move(
+        self,
+    ) -> None:
+        signup = make_fill(11, EventRole.DPS, waitlisted=True)
+
+        merged = merge_roster_updates(
+            [
+                RosterUpdate(demoted=(signup,)),
+                RosterUpdate(promoted=(replace(signup, waitlisted=False),)),
+            ]
+        )
+
+        assert not merged.has_changes
+
+    def test_a_deleted_event_takes_its_fill_choices_with_it(
+        self,
+        store: EventStore,
+    ) -> None:
+        event = create_event(store, repeat_frequency=RepeatFrequency.WEEKLY)
+        store.set_fill_preference(event.event_id, 11, True)
+
+        store.delete_event(event.event_id)
+
+        assert not store.get_fill_preference(event.event_id, 11)

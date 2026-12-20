@@ -31,6 +31,7 @@ from gw2bot.events.models import (
     RepeatFrequency,
     available_edit_tokens,
     normalize_stored_roles,
+    regular_signups,
 )
 from gw2bot.events.views.lifecycle import open_event_edit
 from gw2bot.events.views.shared import (
@@ -215,7 +216,12 @@ class EventSettingsButton(
             return
         event, occurrence = context
         await interaction.response.send_message(
-            _describe_signup_settings(bot, event, interaction.user.id),
+            _describe_signup_settings(
+                bot,
+                event,
+                interaction.user.id,
+                occurrence=occurrence,
+            ),
             view=SignupSettingsView(bot, event, occurrence, interaction.user.id),
             ephemeral=True,
         )
@@ -237,12 +243,81 @@ def _describe_signup_settings(
     bot: Gw2Bot,
     event: Event,
     discord_user_id: int,
+    *,
+    occurrence: EventOccurrence | None = None,
 ) -> str:
     lines = ["**Your sign-up settings**"]
     lines.extend(_series_setting_lines(bot, event, discord_user_id))
+    if occurrence is not None:
+        lines.extend(
+            _fill_setting_lines(bot, event, occurrence, discord_user_id)
+        )
     if _mentee_question_silenced(bot, event, discord_user_id):
         lines.append("Mentee question for this event: **never ask**")
     return "\n".join(lines)
+
+
+def _offers_fill_for_every_run(
+    bot: Gw2Bot,
+    event: Event,
+    occurrence: EventOccurrence,
+) -> bool:
+    """Whether being a fill can be chosen for the series, not just this run.
+
+    The same runs automatic sign-up serves: a repeating event with a run
+    after this one still to come.
+    """
+    from gw2bot.events.posting import is_last_run_of_series
+
+    return (
+        event.repeat_frequency is not RepeatFrequency.NONE
+        and _series_has_runs_left(bot, event)
+        and not is_last_run_of_series(bot, event, occurrence)
+    )
+
+
+def _fill_standing(
+    bot: Gw2Bot,
+    event: Event,
+    occurrence: EventOccurrence,
+    discord_user_id: int,
+) -> bool:
+    """Whether the member is a fill here: on their signup, or the next one."""
+    from gw2bot.events.posting import series_fill
+
+    signup = bot.event_store.get_signup(
+        occurrence.occurrence_id,
+        discord_user_id,
+    )
+    if signup is not None:
+        return signup.fill
+    return series_fill(bot, event, discord_user_id)
+
+
+def _fill_setting_lines(
+    bot: Gw2Bot,
+    event: Event,
+    occurrence: EventOccurrence,
+    discord_user_id: int,
+) -> list[str]:
+    from gw2bot.events.posting import series_fill
+
+    lines: list[str] = []
+    signup = bot.event_store.get_signup(
+        occurrence.occurrence_id,
+        discord_user_id,
+    )
+    if signup is not None:
+        lines.append(
+            f"Fill for this run: **{'yes' if signup.fill else 'no'}**"
+        )
+    if _offers_fill_for_every_run(bot, event, occurrence):
+        every = series_fill(bot, event, discord_user_id)
+        lines.append(
+            "Fill for every run of this event: "
+            f"**{'on' if every else 'off'}**"
+        )
+    return lines
 
 
 def _mentee_question_silenced(
@@ -328,6 +403,10 @@ class _SignupSettingsButton(discord.ui.Button["SignupSettingsView"]):
             await view._disable_auto(interaction)
         elif self._action == "reset_mentee":
             await view._reset_mentee_question(interaction)
+        elif self._action == "fill_on":
+            await view._choose_fill(interaction, True)
+        elif self._action == "fill_off":
+            await view._choose_fill(interaction, False)
         else:
             await view._reset_preference(interaction)
 
@@ -427,6 +506,24 @@ class SignupSettingsView(discord.ui.View):
                     "reset_preference",
                 )
             )
+        # Offered on every event: a fill is chosen per run, and for the whole
+        # series where there is one.
+        if _fill_standing(bot, event, occurrence, discord_user_id):
+            self.add_item(
+                _SignupSettingsButton(
+                    "Stop being a fill",
+                    discord.ButtonStyle.secondary,
+                    "fill_off",
+                )
+            )
+        else:
+            self.add_item(
+                _SignupSettingsButton(
+                    "Be a fill",
+                    discord.ButtonStyle.secondary,
+                    "fill_on",
+                )
+            )
         # Offered on one-off events too: the mentee question is asked of
         # every sign-up, not only the repeats.
         if _mentee_question_silenced(bot, event, discord_user_id):
@@ -490,6 +587,7 @@ class SignupSettingsView(discord.ui.View):
             self._occurrence,
             interaction.user.id,
         )
+        flow.fill = signup.fill
         await interaction.response.edit_message(
             content="Pick your new role for this event.",
             view=RolePickView(flow),
@@ -556,6 +654,7 @@ class SignupSettingsView(discord.ui.View):
                 self._bot,
                 self._event,
                 interaction.user.id,
+                occurrence=self._occurrence,
             ),
             view=self,
         )
@@ -589,6 +688,7 @@ class SignupSettingsView(discord.ui.View):
                 self._bot,
                 self._event,
                 interaction.user.id,
+                occurrence=self._occurrence,
             ),
             view=self,
         )
@@ -613,6 +713,7 @@ class SignupSettingsView(discord.ui.View):
             self._bot,
             self._event,
             interaction.user.id,
+            occurrence=self._occurrence,
         )
         await interaction.response.edit_message(
             content=(
@@ -627,6 +728,124 @@ class SignupSettingsView(discord.ui.View):
                 self._occurrence,
                 interaction.user.id,
             ),
+        )
+
+    async def _choose_fill(
+        self,
+        interaction: discord.Interaction,
+        fill: bool,
+    ) -> None:
+        from gw2bot.events.posting import series_fill
+
+        # Asked whether it should repeat wherever there are runs for it to
+        # repeat on - except stopping, when only this run was ever a fill.
+        if _offers_fill_for_every_run(self._bot, self._event, self._occurrence) and (
+            fill or series_fill(self._bot, self._event, interaction.user.id)
+        ):
+            await interaction.response.edit_message(
+                content=_fill_scope_question(fill),
+                view=FillScopeView(self, fill),
+            )
+            return
+        await self._apply_fill(interaction, fill, every_run=False)
+
+    async def _apply_fill(
+        self,
+        interaction: discord.Interaction,
+        fill: bool,
+        *,
+        every_run: bool,
+    ) -> None:
+        from gw2bot.events.posting import apply_fill_choice
+
+        user_id = interaction.user.id
+        before = self._bot.event_store.get_signup(
+            self._occurrence.occurrence_id,
+            user_id,
+        )
+        if before is None:
+            if not every_run:
+                # Nothing to change on a run the member is not signed up
+                # for: this run's choice is made by signing up with it.
+                LOGGER.debug(
+                    "Starting a signup from the fill setting; "
+                    "occurrence_id=%s user_id=%s fill=%s",
+                    self._occurrence.occurrence_id,
+                    user_id,
+                    fill,
+                )
+                await start_signup_flow(
+                    self._bot,
+                    interaction,
+                    self._occurrence.occurrence_id,
+                    fill=fill,
+                )
+                return
+            if await self._series_ended(interaction):
+                return
+            self._bot.event_store.set_fill_preference(
+                self._event.event_id,
+                user_id,
+                fill,
+            )
+            await interaction.response.edit_message(
+                content=(
+                    f"{self._describe(user_id)}\n\n"
+                    + (
+                        "You will sign up as a fill for every run of this "
+                        "event. Press **Sign up** to join this one."
+                        if fill
+                        else "You will sign up normally for every run of "
+                        "this event."
+                    )
+                ),
+                view=self._fresh(user_id),
+            )
+            return
+        # Settling the roster announces and re-renders the post, which can
+        # outrun the three seconds an interaction has to be answered in.
+        await interaction.response.edit_message(
+            content="Updating your signup…",
+            view=None,
+        )
+        try:
+            after = await apply_fill_choice(
+                self._bot,
+                self._event,
+                self._occurrence,
+                user_id,
+                fill,
+                every_run=every_run,
+            )
+        except ValueError as error:
+            await interaction.edit_original_response(
+                content=str(error),
+                view=None,
+            )
+            return
+        await interaction.edit_original_response(
+            content=(
+                f"{self._describe(user_id)}\n\n"
+                f"{_fill_outcome(before, after, fill, every_run)}"
+            ),
+            view=self._fresh(user_id),
+        )
+
+    def _describe(self, discord_user_id: int) -> str:
+        return _describe_signup_settings(
+            self._bot,
+            self._event,
+            discord_user_id,
+            occurrence=self._occurrence,
+        )
+
+    def _fresh(self, discord_user_id: int) -> SignupSettingsView:
+        # A fresh panel, so the fill button reads the choice just made.
+        return SignupSettingsView(
+            self._bot,
+            self._event,
+            self._occurrence,
+            discord_user_id,
         )
 
     async def _reset_preference(
@@ -647,9 +866,85 @@ class SignupSettingsView(discord.ui.View):
                 self._bot,
                 self._event,
                 interaction.user.id,
+                occurrence=self._occurrence,
             ),
             view=self,
         )
+
+
+def _fill_scope_question(fill: bool) -> str:
+    if fill:
+        return (
+            "Be a fill for only this run, or for every run of this event?\n\n"
+            "A fill only takes a seat nobody else needs. If someone who signs "
+            "up normally needs your seat and no other seat fits your roles, "
+            "you move to the waitlist."
+        )
+    return (
+        "Stop being a fill for only this run, or for every run of this event?"
+    )
+
+
+def _fill_outcome(
+    before: EventSignup,
+    after: EventSignup | None,
+    fill: bool,
+    every_run: bool,
+) -> str:
+    scope = (
+        "for every run of this event" if every_run else "for this run"
+    )
+    if after is None:
+        return "You are no longer signed up for this event."
+    if fill:
+        outcome = f"You are now a fill {scope}."
+        if after.waitlisted and not before.waitlisted:
+            outcome += (
+                " Someone who signed up normally was waiting for a seat, so "
+                "you moved to the **waitlist**."
+            )
+        elif not after.waitlisted:
+            outcome += (
+                " You keep your seat until someone who signs up normally "
+                "needs it."
+            )
+        return outcome
+    outcome = f"You are no longer a fill {scope}."
+    if before.waitlisted and not after.waitlisted:
+        outcome += " A seat fits your roles, so you moved up from the waitlist."
+    elif after.waitlisted:
+        outcome += (
+            " You stay on the waitlist, in line from now with everyone who "
+            "signed up normally."
+        )
+    return outcome
+
+
+class _FillScopeButton(discord.ui.Button["FillScopeView"]):
+    def __init__(self, label: str, every_run: bool):
+        super().__init__(label=label, style=discord.ButtonStyle.primary)
+        self._every_run = every_run
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        view = self.view
+        if view is None:
+            return
+        await view.panel._apply_fill(
+            interaction,
+            view.fill,
+            every_run=self._every_run,
+        )
+
+
+class FillScopeView(discord.ui.View):
+    """Asks whether a fill choice is for only this run or for every run."""
+
+    def __init__(self, panel: SignupSettingsView, fill: bool):
+        super().__init__(timeout=FLOW_TIMEOUT_SECONDS)
+        self.panel = panel
+        self.fill = fill
+        self.add_item(_FillScopeButton("Only this run", every_run=False))
+        self.add_item(_FillScopeButton("Every run", every_run=True))
 
 
 class SignUpOfferButton(discord.ui.Button["SignUpOfferView"]):
@@ -1396,7 +1691,16 @@ async def start_signup_flow(
     bot: Gw2Bot,
     interaction: discord.Interaction,
     occurrence_id: int,
+    *,
+    fill: bool | None = None,
 ) -> None:
+    """Sign the member up, asking whatever this event still needs to know.
+
+    ``fill`` signs them up as a fill, or as a normal member, for this run
+    whatever they chose for the series; None follows that choice.
+    """
+    from gw2bot.events.posting import series_fill
+
     context = await _load_event_context(bot, interaction, occurrence_id)
     if context is None:
         return
@@ -1449,6 +1753,11 @@ async def start_signup_flow(
         event.category.value,
     )
     flow = SignupFlow(bot, event, occurrence, interaction.user.id)
+    flow.fill = (
+        fill
+        if fill is not None
+        else series_fill(bot, event, interaction.user.id)
+    )
     if not event.capacity.has_roles:
         await flow.finalize(interaction)
         return
@@ -1521,6 +1830,8 @@ class SignupFlow:
         self.role: EventRole | None = None
         self.flex_roles: tuple[EventRole, ...] = ()
         self.skip_remember_prompt = False
+        # Whether the member is signing up as a fill (see EventSignup.fill).
+        self.fill = False
 
     def series_has_runs_left(self) -> bool:
         """Whether a choice answered now still has a run to serve.
@@ -1568,10 +1879,13 @@ class SignupFlow:
 
     def roster_for_labels(self) -> list[EventSignup]:
         # The signups the role-picker labels are computed against; an edit
-        # flow narrows this (see EditSignupFlow).
-        return self.bot.event_store.get_signups(
+        # flow narrows this (see EditSignupFlow). A member who is not a fill
+        # can take a seat from one, so a role only fills hold is not full to
+        # them.
+        signups = self.bot.event_store.get_signups(
             self.occurrence.occurrence_id
         )
+        return signups if self.fill else regular_signups(signups)
 
     async def continue_after_roles(
         self,
@@ -1652,6 +1966,7 @@ class SignupFlow:
                 self.discord_user_id,
                 self.role,
                 self.flex_roles,
+                fill=self.fill,
             )
         except ValueError as error:
             await edit(content=str(error), view=None)
@@ -1719,6 +2034,25 @@ class SignupFlow:
 
 
 def _signup_summary(signup: EventSignup) -> str:
+    summary = _seat_summary(signup)
+    if signup.fill:
+        summary += f"\n\n{FILL_EXPLANATION}"
+    return summary
+
+
+FILL_EXPLANATION = (
+    "You are a **fill**: you only take a seat nobody else needs, and if "
+    "someone who signs up normally needs yours and no other seat fits your "
+    "roles, you move to the waitlist."
+)
+
+
+def _seat_summary(signup: EventSignup) -> str:
+    if signup.waitlisted and signup.fill:
+        return (
+            "No open seat fits your roles, so you were added to the "
+            "**waitlist** as a fill."
+        )
     if signup.waitlisted and signup.role is None:
         return (
             "The event is currently full, so you were added to the "
@@ -1732,6 +2066,10 @@ def _signup_summary(signup: EventSignup) -> str:
         )
     if signup.assigned_role is not None:
         summary = f"You signed up as **{signup.assigned_role.value}**."
+        if signup.fill:
+            summary = (
+                f"You signed up as a fill for **{signup.assigned_role.value}**."
+            )
         if (
             signup.role is not None
             and signup.assigned_role != signup.role

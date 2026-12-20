@@ -361,6 +361,11 @@ class EventSignup:
     # row, so it can never carry one over.
     mentee: MenteeStatus = MenteeStatus.NONE
     mentee_requested_at: datetime | None = None
+    # A fill only takes a seat nobody else wants: any member who signs up
+    # normally outranks every fill, so a fill is moved to the waitlist when
+    # that member needs their seat and no other seat fits the fill's roles.
+    # Among fills, seats still go first come, first served.
+    fill: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -719,10 +724,18 @@ class RosterUpdate:
     # store hands the slot on inside the same write that frees it, so this is
     # read off the roster before and after a change rather than decided here.
     mentee_promoted: tuple[EventSignup, ...] = ()
+    # Fills moved from a seat to the waitlist to make room for a member who
+    # signed up normally.
+    demoted: tuple[EventSignup, ...] = ()
 
     @property
     def has_changes(self) -> bool:
-        return bool(self.reassigned or self.promoted or self.mentee_promoted)
+        return bool(
+            self.reassigned
+            or self.promoted
+            or self.mentee_promoted
+            or self.demoted
+        )
 
 
 def _composition_gap(
@@ -909,27 +922,117 @@ def seated_candidates(
     signups: Sequence[EventSignup],
 ) -> list[RosterCandidate]:
     # The user id tiebreak keeps FCFS priority deterministic when two members
-    # share a signed_up_at timestamp.
+    # share a signed_up_at timestamp. Fills come after everyone else, so the
+    # solve never flexes a member off their preferred role to suit a fill.
     seated = sorted(
         (signup for signup in signups if not signup.waitlisted),
-        key=lambda signup: (signup.signed_up_at, signup.discord_user_id),
+        key=lambda signup: (
+            signup.fill,
+            signup.signed_up_at,
+            signup.discord_user_id,
+        ),
     )
-    candidates: list[RosterCandidate] = []
-    for signup in seated:
-        if signup.role is None:
-            # A seated signup without a role only occurs in corrupt or legacy
-            # data (e.g. a category change that was never rebalanced). Treat
-            # it as rigid DPS so it still occupies capacity.
-            preferences: tuple[EventRole, ...] = (EventRole.DPS,)
-        else:
-            preferences = preferred_role_order(signup.role, signup.flex_roles)
-        candidates.append(
-            RosterCandidate(
-                discord_user_id=signup.discord_user_id,
-                preferences=preferences,
+    return [_candidate(signup) for signup in seated]
+
+
+def _candidate(signup: EventSignup) -> RosterCandidate:
+    if signup.role is None:
+        # A seated signup without a role only occurs in corrupt or legacy
+        # data (e.g. a category change that was never rebalanced). Treat
+        # it as rigid DPS so it still occupies capacity.
+        preferences: tuple[EventRole, ...] = (EventRole.DPS,)
+    else:
+        preferences = preferred_role_order(signup.role, signup.flex_roles)
+    return RosterCandidate(
+        discord_user_id=signup.discord_user_id,
+        preferences=preferences,
+    )
+
+
+def regular_signups(signups: Sequence[EventSignup]) -> list[EventSignup]:
+    """The signups that are not fills: the ones a fill never outranks."""
+    return [signup for signup in signups if not signup.fill]
+
+
+def settle_roster(
+    capacity: CategoryCapacity,
+    signups: Sequence[EventSignup],
+) -> list[EventSignup] | None:
+    """Seat a roster with fills ranked below every other member.
+
+    ``signups`` must be in priority order: the store's sign-up order, with a
+    newcomer not yet stored appended last. Returns them in the same order
+    with ``waitlisted`` and ``assigned_role`` settled, or None when the
+    members already seated cannot all be seated together, which only corrupt
+    data produces; nothing should then be changed.
+
+    Members who are not fills are seated first and keep their seats, as they
+    always have: the waitlist is swept in order and each member who fits
+    beside them is admitted. Fills are seated only into what is left. A
+    seated fill keeps their seat while it still fits - flexed to another of
+    their roles if need be - and is moved to the waitlist when it does not.
+    Waitlisted fills are then admitted in order into whatever remains. The
+    final solve gives every seated member the best role their place in that
+    order allows.
+    """
+    regular = [signup for signup in signups if not signup.fill]
+    fills = [signup for signup in signups if signup.fill]
+    if not capacity.has_roles:
+        seats = capacity.total
+        seated = [signup for signup in regular if not signup.waitlisted]
+        for signup in [
+            *(signup for signup in regular if signup.waitlisted),
+            *(signup for signup in fills if not signup.waitlisted),
+            *(signup for signup in fills if signup.waitlisted),
+        ]:
+            if seats is None or len(seated) < seats:
+                seated.append(signup)
+        kept = {signup.discord_user_id for signup in seated}
+        return [
+            replace(
+                signup,
+                assigned_role=None,
+                waitlisted=signup.discord_user_id not in kept,
             )
+            for signup in signups
+        ]
+    seated = [signup for signup in regular if not signup.waitlisted]
+    pool = [_candidate(signup).preferences for signup in seated]
+    if roster_shortfall(capacity, pool) is None:
+        return None
+
+    def admit(signup: EventSignup) -> None:
+        preferences = _candidate(signup).preferences
+        if roster_admits(capacity, pool, preferences):
+            pool.append(preferences)
+            seated.append(signup)
+
+    for signup in regular:
+        # A role-less signup cannot hold a seat in a role-based roster, so it
+        # stays waitlisted.
+        if signup.waitlisted and signup.role is not None:
+            admit(signup)
+    for signup in fills:
+        if not signup.waitlisted:
+            admit(signup)
+    for signup in fills:
+        if signup.waitlisted and signup.role is not None:
+            admit(signup)
+    solution = solve_roster(
+        capacity,
+        [_candidate(signup) for signup in seated],
+    )
+    if solution is None:
+        # Unreachable: every admission above kept the seated set feasible.
+        return None
+    return [
+        replace(
+            signup,
+            assigned_role=solution.get(signup.discord_user_id),
+            waitlisted=signup.discord_user_id not in solution,
         )
-    return candidates
+        for signup in signups
+    ]
 
 
 def can_admit(
@@ -1057,22 +1160,27 @@ def rebalance_signups(
     waitlisted member, because there is no cap left to hold them back.
     """
     if not capacity.has_roles:
-        reseated: list[EventSignup] = []
-        for signup in signups:
-            reseated.append(
-                replace(
-                    signup,
-                    assigned_role=None,
-                    waitlisted=(
-                        capacity.total is not None
-                        and count_roster(reseated).active >= capacity.total
-                    ),
-                )
+        # Fills are seated after everyone else, into whatever is left.
+        reseated_by_user: dict[int, EventSignup] = {}
+        active = 0
+        for signup in [*regular_signups(signups), *(
+            signup for signup in signups if signup.fill
+        )]:
+            waitlisted = capacity.total is not None and active >= capacity.total
+            reseated_by_user[signup.discord_user_id] = replace(
+                signup,
+                assigned_role=None,
+                waitlisted=waitlisted,
             )
-        return reseated
+            active += not waitlisted
+        return [reseated_by_user[signup.discord_user_id] for signup in signups]
     ordered = sorted(
         signups,
-        key=lambda signup: (signup.signed_up_at, signup.discord_user_id),
+        key=lambda signup: (
+            signup.fill,
+            signup.signed_up_at,
+            signup.discord_user_id,
+        ),
     )
     admitted: list[EventSignup] = []
     admitted_prefs: list[tuple[EventRole, ...]] = []

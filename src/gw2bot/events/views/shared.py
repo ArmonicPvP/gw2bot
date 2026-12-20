@@ -45,6 +45,7 @@ from gw2bot.events.models import (
     ROLE_EMOJI,
     fitting_roles,
     is_roster_full,
+    regular_signups,
     supported_roles,
 )
 
@@ -599,7 +600,7 @@ def _preview_status(
         event.start_time,
         event.duration_minutes,
         datetime.now(UTC),
-        is_roster_full(event.capacity, signups),
+        is_roster_full(event.capacity, regular_signups(signups)),
     )
 
 

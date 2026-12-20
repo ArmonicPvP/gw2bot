@@ -860,6 +860,14 @@ class EventSignupRecord(Base):
         String,
         nullable=True,
     )
+    # Whether the member signed up as a fill: seated only where nobody who
+    # signed up normally needs the seat.
+    fill: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default="0",
+    )
 
 
 class EventReminderRecord(Base):
@@ -914,6 +922,19 @@ class EventMenteeOptOutRecord(Base):
     # One row per member who answered the mentee question with "never ask
     # again". Per event, like the other sign-up questions: turning down the
     # slot on one event says nothing about the next leader who wants a mentee.
+    event_id: Mapped[int] = mapped_column(
+        ForeignKey("gw2_events.event_id"),
+        primary_key=True,
+    )
+    discord_user_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+
+
+class EventFillPreferenceRecord(Base):
+    __tablename__ = "gw2_event_fill_preferences"
+
+    # One row per member who asked to be a fill for every run of an event.
+    # Per event, like the other sign-up settings: being happy to fill one
+    # series says nothing about the next.
     event_id: Mapped[int] = mapped_column(
         ForeignKey("gw2_events.event_id"),
         primary_key=True,
@@ -1393,6 +1414,13 @@ def initialize_database(engine: Engine) -> set[str]:
         _add_missing_column(
             operations, signup_columns, EventSignupRecord.__tablename__,
             Column("mentee_requested_at", String, nullable=True),
+            added_columns,
+        )
+        # Nothing to backfill: every signup made before fills existed was a
+        # normal one.
+        _add_missing_column(
+            operations, signup_columns, EventSignupRecord.__tablename__,
+            Column("fill", Boolean, nullable=False, server_default="0"),
             added_columns,
         )
 

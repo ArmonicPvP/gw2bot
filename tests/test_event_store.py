@@ -482,6 +482,53 @@ def test_migration_adds_the_mentee_columns_to_existing_db(
         store.close()
 
 
+def test_migration_adds_the_fill_column_to_existing_db(
+    tmp_path: Path,
+) -> None:
+    db_path = str(tmp_path / "legacy.db")
+    engine = create_database_engine(db_path)
+    # Build the current schema, then simulate a database created before
+    # members could sign up as a fill.
+    initialize_database(engine)
+    with engine.begin() as connection:
+        connection.execute(
+            text("ALTER TABLE gw2_event_signups DROP COLUMN fill")
+        )
+        connection.execute(
+            text(
+                "INSERT INTO gw2_events (category, title, description, "
+                "channel_id, leader_discord_id, start_time, duration_minutes, "
+                "repeat_frequency, repeat_days, created_at, cancelled, "
+                "delete_previous_on_repeat, ping_role_ids, requirements) "
+                "VALUES ('Fractal', 't', 'd', 1, 2, "
+                "'2027-01-30T20:00:00+00:00', 90, 'daily', '', "
+                "'2027-01-01T00:00:00+00:00', 0, 0, '', '')"
+            )
+        )
+        connection.execute(
+            text(
+                "INSERT INTO gw2_event_signups (occurrence_id, "
+                "discord_user_id, role, assigned_role, flex_roles, "
+                "signed_up_at, waitlisted, edit_tokens) VALUES "
+                "(1, 2, 'Just DPS', 'Just DPS', '', "
+                "'2027-01-01T00:00:00+00:00', 0, 3.0)"
+            )
+        )
+
+    added = initialize_database(engine)
+    engine.dispose()
+
+    assert "fill" in added
+    store = EventStore(db_path)
+    try:
+        # Every signup made before fills existed was a normal one.
+        signup = store.get_signup(1, 2)
+        assert signup is not None
+        assert signup.fill is False
+    finally:
+        store.close()
+
+
 def test_migration_adds_max_participants_to_existing_db(
     tmp_path: Path,
 ) -> None:

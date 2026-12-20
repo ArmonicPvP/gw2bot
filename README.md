@@ -312,6 +312,17 @@ and otherwise puts them on the waitlist (⌛️). Signing out promotes from the
 waitlist. On repeating events, members can opt into automatic sign-up and
 remembered roles from the ⚙️ menu.
 
+**Fills.** From the ⚙️ menu, a member can choose **Be a fill**. A fill only
+takes a seat nobody else wants. When someone signs up normally and needs a
+fill's seat, the fill is moved to another of their roles if one fits, or to the
+waitlist if not, and the thread is told. Fills never push anyone else out, and
+when a seat frees, members who signed up normally get it before fills do. On a
+repeating event the menu asks whether to be a fill for only this run or for
+every run; "every run" also applies to automatic sign-ups. Switching to or from
+fill on a run counts as one of that member's signup edits, and a member who
+stops being a fill takes their place in line from that moment. Fills are marked
+"(fill)" on the post, and a roster filled out by fills still shows as 🟢 open.
+
 **Leaders.** An event's leader is signed up for it when they post it. On a
 role-based event, `/event new` asks for the leader's main and flex roles before
 posting. If the leader was changed to someone else before posting, nobody is
@@ -327,7 +338,8 @@ Members who sign up are asked if they want it; extra takers go on a mentee
 waitlist.
 
 **Status.** The embed color and signup thread name (`<status> | MM.dd.yyyy |
-HH:mm`) show 🟢 open, 🔴 full, 🟡 ongoing, or ⚫️ over.
+HH:mm`) show 🟢 open, 🔴 full, 🟡 ongoing, or ⚫️ over. Only members who are not
+fills count toward 🔴 full.
 
 **Destinations.** An event can be posted to a text channel, where the bot opens
 a signup thread, or into an existing forum post. The bot only ever removes its
