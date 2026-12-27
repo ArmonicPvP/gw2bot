@@ -39,6 +39,7 @@ from gw2bot.events.posting.roster import (
     complete_signup as complete_signup,
     departed_roster_members as departed_roster_members,
     disable_auto_signup as disable_auto_signup,
+    ensure_leader_auto_signup as ensure_leader_auto_signup,
     mentee_movement as mentee_movement,
     mentee_snapshot as mentee_snapshot,
     merge_roster_updates as merge_roster_updates,

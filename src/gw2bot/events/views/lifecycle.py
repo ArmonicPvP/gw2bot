@@ -389,6 +389,7 @@ async def apply_event_edit(
     one, so only one edit can be undone.
     """
     from gw2bot.events.posting import (
+        ensure_leader_auto_signup,
         mentee_movement,
         mentee_snapshot,
         notify_roster_update,
@@ -529,6 +530,23 @@ async def apply_event_edit(
             view=None,
         )
         return
+    if (
+        previous is not None
+        and previous.leader_discord_id != updated.leader_discord_id
+    ):
+        # The new leader is signed up for every later run, as a leader who
+        # posted the event would be, when their roles are known. The edit is
+        # saved, so a store that refuses here costs only that: the next run
+        # fills it in again.
+        try:
+            ensure_leader_auto_signup(bot, updated)
+        except SQLAlchemyError as exc:
+            LOGGER.error(
+                "Could not fill in the new leader's automatic sign-up; "
+                "event_id=%s error_type=%s",
+                updated.event_id,
+                type(exc).__name__,
+            )
     channel_changed = old_channel_id != updated.channel_id
     moving = repost and channel_changed
     # The category picks the capacity the roster was seated against, and a

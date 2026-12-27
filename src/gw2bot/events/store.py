@@ -1827,6 +1827,34 @@ class EventStore:
             )
             return _signup_from_record(record) if record is not None else None
 
+    def get_latest_event_signup(
+        self,
+        event_id: int,
+        discord_user_id: int,
+    ) -> EventSignup | None:
+        """The member's sign-up on the latest of this event's runs they joined.
+
+        What a leader who was never asked for their roles last signed up as,
+        so a repeating event can carry those roles into its later runs.
+        """
+        with self._sessions() as session:
+            rows = session.execute(
+                select(EventSignupRecord, EventOccurrenceRecord.start_time)
+                .join(
+                    EventOccurrenceRecord,
+                    EventOccurrenceRecord.occurrence_id
+                    == EventSignupRecord.occurrence_id,
+                )
+                .where(EventOccurrenceRecord.event_id == event_id)
+                .where(EventSignupRecord.discord_user_id == discord_user_id)
+            ).all()
+            if not rows:
+                return None
+            # Parsed rather than ordered in SQL, like has_later_occurrence:
+            # the latest run is decided by the instant, not the text.
+            record, _ = max(rows, key=lambda row: _parse_time(row[1]))
+            return _signup_from_record(record)
+
     def add_signup(
         self,
         *,

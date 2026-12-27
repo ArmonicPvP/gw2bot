@@ -27,6 +27,7 @@ from gw2bot.events.formatting import (
     signup_edit_limit_message,
 )
 from gw2bot.events.models import (
+    AutoSignup,
     AutoSignupChoice,
     CategoryCapacity,
     Event,
@@ -35,6 +36,7 @@ from gw2bot.events.models import (
     EventSignup,
     EventStatus,
     MenteeStatus,
+    PreferenceMode,
     RepeatFrequency,
     RoleChange,
     RosterAssignment,
@@ -2207,13 +2209,123 @@ async def apply_signup_edit(
     )
 
 
+def _known_leader_roles(
+    bot: Gw2Bot,
+    event: Event,
+) -> tuple[EventRole | None, tuple[EventRole, ...], str] | None:
+    """The roles a leader with no stored choice can be signed up as.
+
+    Returns the main and flex roles with where they came from, or None when
+    the event needs roles and the leader has never given any for it. Their
+    latest sign-up for one of its runs comes first, then the roles they asked
+    the event to remember - the same order turning automatic sign-up on from
+    the ⚙️ menu uses.
+    """
+    if not event.capacity.has_roles:
+        return None, (), "headcount"
+    leader_id = event.leader_discord_id
+    latest = bot.event_store.get_latest_event_signup(event.event_id, leader_id)
+    if latest is not None and latest.role is not None:
+        role, flex_roles = normalize_stored_roles(
+            event.capacity,
+            latest.role,
+            latest.flex_roles,
+        )
+        return role, flex_roles, "latest_signup"
+    preference = bot.event_store.get_signup_preference(
+        event.event_id,
+        leader_id,
+    )
+    if (
+        preference is not None
+        and preference.mode is PreferenceMode.REMEMBER
+        and preference.role is not None
+    ):
+        role, flex_roles = normalize_stored_roles(
+            event.capacity,
+            preference.role,
+            preference.flex_roles,
+        )
+        return role, flex_roles, "remembered"
+    return None
+
+
+def ensure_leader_auto_signup(
+    bot: Gw2Bot,
+    event: Event,
+) -> AutoSignup | None:
+    """The leader's automatic sign-up for their repeating event, stored if unset.
+
+    A leader is signed up for every run of their own repeating event without
+    being asked. Posting the event stores that along with the roles they
+    picked, but a leader who did not post it has nothing stored: the event
+    was created before leaders were signed up, someone else posted it for
+    them, or an edit or a handover made them its leader. This fills that in
+    from what is known. A headcount event needs no roles, and a role-based
+    one uses the roles the leader last signed up for one of its runs with,
+    or the ones they asked it to remember. Without either there is nothing
+    to sign them up as, so they stay unset until they sign up once.
+
+    A choice already stored is kept: a leader who turned automatic sign-up
+    off stays off. Returns the switched-on sign-up, or None when there is
+    none. Raises SQLAlchemyError for the caller to handle.
+    """
+    if event.repeat_frequency is RepeatFrequency.NONE:
+        return None
+    leader_id = event.leader_discord_id
+    stored = bot.event_store.get_auto_signup(event.event_id, leader_id)
+    if stored is not None:
+        return stored if stored.choice is AutoSignupChoice.YES else None
+    known = _known_leader_roles(bot, event)
+    if known is None:
+        LOGGER.debug(
+            "Left a leader's automatic sign-up unset with no roles to use; "
+            "event_id=%s user_id=%s",
+            event.event_id,
+            leader_id,
+        )
+        return None
+    role, flex_roles, source = known
+    bot.event_store.set_auto_signup(
+        event.event_id,
+        leader_id,
+        AutoSignupChoice.YES,
+        role,
+        flex_roles,
+    )
+    LOGGER.debug(
+        "Turned on a leader's automatic sign-up; event_id=%s user_id=%s "
+        "source=%s flex_count=%s",
+        event.event_id,
+        leader_id,
+        source,
+        len(flex_roles),
+    )
+    return AutoSignup(
+        event_id=event.event_id,
+        discord_user_id=leader_id,
+        choice=AutoSignupChoice.YES,
+        role=role,
+        flex_roles=flex_roles,
+    )
+
+
 def apply_auto_signups(
     bot: Gw2Bot,
     event: Event,
     occurrence: EventOccurrence,
 ) -> int:
     applied = 0
-    for entry in bot.event_store.get_auto_signup_entries(event.event_id):
+    ensure_leader_auto_signup(bot, event)
+    # The leader is seated first, on a roster that is still empty, so they
+    # always get a seat. Later entries can still move them to one of their
+    # flex roles, but never onto the waitlist. The sort is stable, so
+    # everyone else keeps the store's order behind them.
+    entries = sorted(
+        bot.event_store.get_auto_signup_entries(event.event_id),
+        key=lambda entry: entry.discord_user_id != event.leader_discord_id,
+    )
+    for entry in entries:
         signups = bot.event_store.get_signups(occurrence.occurrence_id)
         if any(
             signup.discord_user_id == entry.discord_user_id

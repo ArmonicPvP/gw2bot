@@ -70,6 +70,7 @@ from gw2bot.events.views import (
     EventRosterEditView,
     EventRepeatModal,
     EventScheduleModal,
+    EventSettingsButton,
     EventSignOutButton,
     EventSignUpButton,
     FlexRolesSelect,
@@ -1844,6 +1845,61 @@ class TestLeaderSignedUpOnPost:
         channel.thread.add_user.assert_not_awaited()
         message = interaction.followup.send.await_args.args[0]
         assert "<@55> leads it and was not signed up" in message
+        assert "later runs" not in message
+
+    async def test_a_repeating_draft_led_by_somebody_else_says_what_follows(
+        self,
+        fake_bot: Any,
+        store: EventStore,
+    ) -> None:
+        draft = replace(
+            make_complete_draft(),
+            leader_discord_id=55,
+            repeat_frequency=RepeatFrequency.DAILY,
+        )
+        view = EventConfirmView(fake_bot, draft)
+        interaction = self.make_post_interaction()
+
+        await view.post_event.callback(interaction)
+
+        assert store.get_auto_signup(1, 55) is None
+        message = interaction.followup.send.await_args.args[0]
+        assert "<@55> leads it and was not signed up" in message
+        assert "signs them up for its later runs automatically" in message
+
+    async def test_a_headcount_draft_led_by_somebody_else_seats_the_leader(
+        self,
+        fake_bot: Any,
+        store: EventStore,
+        channel: FakeChannel,
+    ) -> None:
+        # A headcount event needs no roles, so the leader is signed up
+        # whoever posts it.
+        draft = replace(
+            make_complete_draft(),
+            category=EventCategory.WVW,
+            leader_discord_id=55,
+            repeat_frequency=RepeatFrequency.DAILY,
+        )
+        view = EventConfirmView(fake_bot, draft)
+        interaction = self.make_post_interaction()
+
+        await view.post_event.callback(interaction)
+
+        occurrence = store.get_posted_unfinished_occurrences()[0]
+        signup = store.get_signup(occurrence.occurrence_id, 55)
+        assert signup is not None
+        assert not signup.waitlisted
+        assert store.get_signup(occurrence.occurrence_id, 42) is None
+        auto = store.get_auto_signup(1, 55)
+        assert auto is not None
+        assert auto.choice is AutoSignupChoice.YES
+        channel.thread.add_user.assert_awaited_once()
+        assert channel.thread.add_user.await_args is not None
+        assert channel.thread.add_user.await_args.args[0].id == 55
+        message = interaction.followup.send.await_args.args[0]
+        assert "<@55> leads it, so they are signed up for it." in message
+        assert "They will be signed up for every run" in message
 
     async def test_a_picker_answered_after_the_post_does_nothing(
         self,
@@ -3403,6 +3459,121 @@ class TestAutoSignupPrompt:
 
         assert "automatically" in kwargs["content"]
         assert isinstance(kwargs["view"], AutoSignupChoiceView)
+
+    async def test_the_leader_is_signed_up_for_later_runs_without_asking(
+        self,
+        fake_bot: Any,
+        store: EventStore,
+    ) -> None:
+        # Member 42 leads the event, which was posted before leaders were
+        # signed up, so nothing about later runs is stored for them.
+        flow = await self.make_flow(fake_bot, store, 42)
+        flow.flex_roles = (EventRole.QUICKNESS_DPS,)
+
+        kwargs = await self.finalize_and_get_kwargs(flow)
+
+        assert kwargs["view"] is None
+        assert "You lead this event" in kwargs["content"]
+        assert "later runs automatically" in kwargs["content"]
+        auto = store.get_auto_signup(flow.event.event_id, 42)
+        assert auto is not None
+        assert auto.choice is AutoSignupChoice.YES
+        assert auto.role is EventRole.DPS
+        assert auto.flex_roles == (EventRole.QUICKNESS_DPS,)
+
+    async def test_a_leader_who_turned_it_off_is_asked_like_anyone(
+        self,
+        fake_bot: Any,
+        store: EventStore,
+    ) -> None:
+        flow = await self.make_flow(fake_bot, store, 42)
+        store.set_auto_signup(
+            flow.event.event_id,
+            42,
+            AutoSignupChoice.NO,
+            EventRole.DPS,
+            (),
+        )
+
+        kwargs = await self.finalize_and_get_kwargs(flow)
+
+        assert isinstance(kwargs["view"], AutoSignupChoiceView)
+        auto = store.get_auto_signup(flow.event.event_id, 42)
+        assert auto is not None
+        assert auto.choice is AutoSignupChoice.NO
+
+    async def test_a_store_refusing_the_leader_falls_back_to_asking(
+        self,
+        fake_bot: Any,
+        store: EventStore,
+    ) -> None:
+        flow = await self.make_flow(fake_bot, store, 42)
+        store.set_auto_signup = MagicMock(  # type: ignore[method-assign]
+            side_effect=SQLAlchemyError("boom")
+        )
+
+        kwargs = await self.finalize_and_get_kwargs(flow)
+
+        # The seat is committed, so the member still hears about it.
+        assert isinstance(kwargs["view"], AutoSignupChoiceView)
+        assert store.get_signup(flow.occurrence.occurrence_id, 42) is not None
+
+    async def test_the_settings_panel_shows_the_leader_signed_up(
+        self,
+        fake_bot: Any,
+        store: EventStore,
+    ) -> None:
+        # The leader signed up by hand before leaders were signed up for
+        # later runs, so the panel fills that in rather than saying
+        # "disabled" about a sign-up the next run is going to make.
+        flow = await self.make_flow(fake_bot, store, 42)
+        store.add_signup(
+            occurrence_id=flow.occurrence.occurrence_id,
+            discord_user_id=42,
+            role=EventRole.QUICKNESS_DPS,
+            assigned_role=EventRole.QUICKNESS_DPS,
+            flex_roles=(),
+            waitlisted=False,
+        )
+        interaction = make_interaction()
+        interaction.client = fake_bot
+
+        await EventSettingsButton(flow.occurrence.occurrence_id).callback(
+            interaction
+        )
+
+        content = interaction.response.send_message.await_args.args[0]
+        assert "Automatic sign-up for this event: **enabled**" in content
+        auto = store.get_auto_signup(flow.event.event_id, 42)
+        assert auto is not None
+        assert auto.choice is AutoSignupChoice.YES
+        assert auto.role is EventRole.QUICKNESS_DPS
+
+    async def test_the_settings_panel_fills_in_nothing_for_a_member(
+        self,
+        fake_bot: Any,
+        store: EventStore,
+    ) -> None:
+        flow = await self.make_flow(fake_bot, store, 21)
+        store.add_signup(
+            occurrence_id=flow.occurrence.occurrence_id,
+            discord_user_id=21,
+            role=EventRole.DPS,
+            assigned_role=EventRole.DPS,
+            flex_roles=(),
+            waitlisted=False,
+        )
+        interaction = make_interaction()
+        interaction.user = SimpleNamespace(id=21, roles=[])
+        interaction.client = fake_bot
+
+        await EventSettingsButton(flow.occurrence.occurrence_id).callback(
+            interaction
+        )
+
+        content = interaction.response.send_message.await_args.args[0]
+        assert "Automatic sign-up for this event: **disabled**" in content
+        assert store.get_auto_signup(flow.event.event_id, 21) is None
 
     async def test_finalize_normalizes_a_role_against_a_changed_category(
         self,
@@ -6745,6 +6916,66 @@ class TestMenteeSignup:
 
 
 class TestEventEditConfirmView:
+    async def save_with_new_leader(
+        self,
+        fake_bot: Any,
+        store: EventStore,
+        repeat_frequency: RepeatFrequency = RepeatFrequency.DAILY,
+    ) -> Any:
+        """Hand the lead to member 11, who is signed up for the next run."""
+        event, occurrence = make_posted_edit_event(
+            store,
+            repeat_frequency=repeat_frequency,
+        )
+        store.add_signup(
+            occurrence_id=occurrence.occurrence_id,
+            discord_user_id=11,
+            role=EventRole.ALACRITY_HEAL,
+            assigned_role=EventRole.ALACRITY_HEAL,
+            flex_roles=(EventRole.DPS,),
+            waitlisted=False,
+        )
+        draft = draft_from_event(event, ZoneInfo("UTC"))
+        draft.leader_discord_id = 11
+        interaction = make_interaction(
+            role_ids=(EVENT_CREATE_ROLE_ID,),
+            message=ephemeral_message(),
+        )
+        interaction.edit_original_response = AsyncMock()
+        await EventEditConfirmView(fake_bot, draft).save_changes.callback(
+            interaction
+        )
+        return event
+
+    async def test_a_new_leader_is_signed_up_for_later_runs(
+        self,
+        fake_bot: Any,
+        store: EventStore,
+    ) -> None:
+        event = await self.save_with_new_leader(fake_bot, store)
+
+        updated = store.get_event(event.event_id)
+        assert updated is not None
+        assert updated.leader_discord_id == 11
+        auto = store.get_auto_signup(event.event_id, 11)
+        assert auto is not None
+        assert auto.choice is AutoSignupChoice.YES
+        assert auto.role is EventRole.ALACRITY_HEAL
+        assert auto.flex_roles == (EventRole.DPS,)
+
+    async def test_a_new_leader_of_a_one_off_event_gets_nothing_stored(
+        self,
+        fake_bot: Any,
+        store: EventStore,
+    ) -> None:
+        event = await self.save_with_new_leader(
+            fake_bot,
+            store,
+            RepeatFrequency.NONE,
+        )
+
+        assert store.get_auto_signup(event.event_id, 11) is None
+
     async def test_failed_refresh_keeps_the_edit_and_omits_exception_payload(
         self,
         fake_bot: Any,

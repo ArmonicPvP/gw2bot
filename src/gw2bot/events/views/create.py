@@ -514,8 +514,8 @@ class EventConfirmView(_PreviewConfirmView):
 
     def _posted_by_leader(self, interaction: discord.Interaction) -> bool:
         # Only the leader can say which roles they will play, so a commander
-        # who handed the draft to somebody else from "Change something" posts
-        # it without signing anybody up.
+        # who handed a role-based draft to somebody else from "Change
+        # something" posts it without asking anybody for roles.
         return self._draft.leader_discord_id == interaction.user.id
 
     async def _ask_leader_roles(
@@ -623,12 +623,9 @@ class EventConfirmView(_PreviewConfirmView):
 
         if not await self._ready_to_post(interaction, from_picker=from_picker):
             return
-        signs_up_leader = self._posted_by_leader(interaction)
-        if (
-            signs_up_leader
-            and self._draft.to_event().capacity.has_roles
-            and role is None
-        ):
+        posted_by_leader = self._posted_by_leader(interaction)
+        has_roles = self._draft.to_event().capacity.has_roles
+        if posted_by_leader and has_roles and role is None:
             # The category was changed to a role-based one from the preview
             # while the leader had the post on its way without roles.
             await self._ask_leader_roles(
@@ -641,6 +638,10 @@ class EventConfirmView(_PreviewConfirmView):
         # puts the preview back exactly as Post event left it.
         await interaction.response.edit_message(content=None, view=None)
         draft_event = self._draft.to_event()
+        # Only the leader can pick their roles, so somebody posting a
+        # role-based event for them signs nobody up. A headcount event needs
+        # no roles, so its leader is signed up whoever posts it.
+        signs_up_leader = posted_by_leader or not has_roles
         event: Event | None = None
         try:
             event = self._bot.event_store.create_event(
@@ -775,7 +776,7 @@ class EventConfirmView(_PreviewConfirmView):
         await interaction.followup.send(
             f"Event **{event.event_id}** was posted in "
             f"<#{event.channel_id}>. "
-            f"{_leader_signup_note(event, leader_signup)}",
+            f"{_leader_signup_note(event, leader_signup, posted_by_leader)}",
             ephemeral=True,
         )
 
@@ -816,25 +817,41 @@ class EventConfirmView(_PreviewConfirmView):
             )
 
 
-def _leader_signup_note(event: Event, signup: EventSignup | None) -> str:
+def _leader_signup_note(
+    event: Event,
+    signup: EventSignup | None,
+    posted_by_leader: bool,
+) -> str:
+    repeats = event.repeat_frequency is not RepeatFrequency.NONE
     if signup is None:
-        return (
+        note = (
             f"<@{event.leader_discord_id}> leads it and was not signed up "
             "for it, since only they can pick their roles. They can sign up "
-            "with **Sign up** on the post."
+            "with **Sign up** on the post"
         )
+        if not repeats:
+            return f"{note}."
+        return (
+            f"{note}, which also signs them up for its later runs "
+            "automatically."
+        )
+    if posted_by_leader:
+        subject, pronoun = "You lead it, so you are", "You"
+    else:
+        subject = f"<@{event.leader_discord_id}> leads it, so they are"
+        pronoun = "They"
     if signup.assigned_role is not None:
         note = (
-            "You lead it, so you are signed up for it as "
+            f"{subject} signed up for it as "
             f"**{signup.assigned_role.value}**."
         )
     else:
-        note = "You lead it, so you are signed up for it."
-    if event.repeat_frequency is RepeatFrequency.NONE:
+        note = f"{subject} signed up for it."
+    if not repeats:
         return note
     return (
-        f"{note} You will be signed up for every run of it automatically; "
-        "the ⚙️ button on the event message turns that off."
+        f"{note} {pronoun} will be signed up for every run of it "
+        "automatically; the ⚙️ button on the event message turns that off."
     )
 
 

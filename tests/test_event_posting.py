@@ -28,6 +28,7 @@ from gw2bot.events.models import (
     EventSignup,
     EventStatus,
     MenteeStatus,
+    PreferenceMode,
     RepeatFrequency,
     RoleChange,
     RosterCandidate,
@@ -54,6 +55,7 @@ from gw2bot.events.posting import (
     delete_event_posts,
     departed_roster_members,
     disable_auto_signup,
+    ensure_leader_auto_signup,
     ensure_next_recurring_occurrence,
     is_last_run_of_series,
     merge_roster_updates,
@@ -7535,6 +7537,268 @@ class TestApplyAutoSignups:
 
         assert "Normalized automatic signup roles" in console
         assert "[REDACTED]" in console
+        assert secret not in console
+
+
+class TestLeaderAutoSignup:
+    """The leader of a repeating event is seated on every run, first."""
+
+    LEADER = 42
+
+    async def next_run(
+        self,
+        bot: Any,
+        store: EventStore,
+        category: EventCategory = EventCategory.FRACTAL,
+    ) -> Any:
+        event, first = await post_new_event(
+            bot,
+            store,
+            category,
+            repeat_frequency=RepeatFrequency.DAILY,
+        )
+        following = store.create_occurrence(
+            event.event_id,
+            START + timedelta(days=1),
+        )
+        return event, first, following
+
+    async def test_the_leader_is_seated_ahead_of_earlier_entries(
+        self,
+        bot: Any,
+        store: EventStore,
+    ) -> None:
+        # Member 11 comes before the leader in the store's order, and both
+        # want the one quickness heal seat.
+        event, _, following = await self.next_run(bot, store)
+        for user_id in (11, self.LEADER):
+            store.set_auto_signup(
+                event.event_id,
+                user_id,
+                AutoSignupChoice.YES,
+                EventRole.QUICKNESS_HEAL,
+                (),
+            )
+
+        assert apply_auto_signups(bot, event, following) == 2
+
+        by_user = {
+            signup.discord_user_id: signup
+            for signup in store.get_signups(following.occurrence_id)
+        }
+        assert not by_user[self.LEADER].waitlisted
+        assert by_user[self.LEADER].assigned_role is EventRole.QUICKNESS_HEAL
+        assert by_user[11].waitlisted
+        # First in the roster's order too, which later seating goes by.
+        assert store.get_signups(following.occurrence_id)[0].discord_user_id == (
+            self.LEADER
+        )
+
+    async def test_a_leader_never_asked_is_seated_with_their_latest_roles(
+        self,
+        bot: Any,
+        store: EventStore,
+    ) -> None:
+        # An event from before leaders were signed up: the leader signed up
+        # for a run by hand, and nothing about later runs was ever stored.
+        event, first = await post_new_event(
+            bot,
+            store,
+            repeat_frequency=RepeatFrequency.DAILY,
+        )
+        await complete_signup(
+            bot,
+            event,
+            first,
+            self.LEADER,
+            EventRole.ALACRITY_HEAL,
+            (EventRole.DPS,),
+        )
+        assert store.get_auto_signup(event.event_id, self.LEADER) is None
+
+        seeded = ensure_next_recurring_occurrence(
+            bot,
+            event,
+            first,
+            START + timedelta(hours=2),
+        )
+
+        assert seeded is not None
+        signup = store.get_signup(seeded.occurrence_id, self.LEADER)
+        assert signup is not None
+        assert not signup.waitlisted
+        assert signup.role is EventRole.ALACRITY_HEAL
+        assert signup.flex_roles == (EventRole.DPS,)
+        stored = store.get_auto_signup(event.event_id, self.LEADER)
+        assert stored is not None
+        assert stored.choice is AutoSignupChoice.YES
+        assert stored.role is EventRole.ALACRITY_HEAL
+        assert stored.flex_roles == (EventRole.DPS,)
+
+    async def test_the_latest_run_the_leader_joined_decides_their_roles(
+        self,
+        bot: Any,
+        store: EventStore,
+    ) -> None:
+        event, first, following = await self.next_run(bot, store)
+        for occurrence, role in (
+            (first, EventRole.DPS),
+            (following, EventRole.QUICKNESS_DPS),
+        ):
+            store.add_signup(
+                occurrence_id=occurrence.occurrence_id,
+                discord_user_id=self.LEADER,
+                role=role,
+                assigned_role=role,
+                flex_roles=(),
+                waitlisted=False,
+            )
+        third = store.create_occurrence(
+            event.event_id,
+            START + timedelta(days=2),
+        )
+
+        assert apply_auto_signups(bot, event, third) == 1
+
+        signup = store.get_signup(third.occurrence_id, self.LEADER)
+        assert signup is not None
+        assert signup.role is EventRole.QUICKNESS_DPS
+
+    async def test_a_leader_never_asked_falls_back_to_remembered_roles(
+        self,
+        bot: Any,
+        store: EventStore,
+    ) -> None:
+        event, _, following = await self.next_run(bot, store)
+        store.set_signup_preference(
+            event.event_id,
+            self.LEADER,
+            EventRole.ALACRITY_DPS,
+            (),
+            PreferenceMode.REMEMBER,
+        )
+
+        assert apply_auto_signups(bot, event, following) == 1
+
+        signup = store.get_signup(following.occurrence_id, self.LEADER)
+        assert signup is not None
+        assert signup.role is EventRole.ALACRITY_DPS
+
+    async def test_a_headcount_leader_never_asked_is_seated(
+        self,
+        bot: Any,
+        store: EventStore,
+    ) -> None:
+        event, _, following = await self.next_run(
+            bot,
+            store,
+            EventCategory.WVW,
+        )
+
+        assert apply_auto_signups(bot, event, following) == 1
+
+        signup = store.get_signup(following.occurrence_id, self.LEADER)
+        assert signup is not None
+        assert signup.role is None
+        assert not signup.waitlisted
+        stored = store.get_auto_signup(event.event_id, self.LEADER)
+        assert stored is not None
+        assert stored.choice is AutoSignupChoice.YES
+
+    async def test_a_leader_with_no_roles_on_record_is_left_unset(
+        self,
+        bot: Any,
+        store: EventStore,
+    ) -> None:
+        # Nothing says which roles they play, so there is nothing to seat
+        # them as until they sign up once.
+        event, _, following = await self.next_run(bot, store)
+
+        assert apply_auto_signups(bot, event, following) == 0
+
+        assert store.get_signups(following.occurrence_id) == []
+        assert store.get_auto_signup(event.event_id, self.LEADER) is None
+
+    @pytest.mark.parametrize(
+        "choice",
+        [AutoSignupChoice.NO, AutoSignupChoice.NEVER_ASK],
+    )
+    async def test_a_leader_who_turned_it_off_stays_off(
+        self,
+        bot: Any,
+        store: EventStore,
+        choice: AutoSignupChoice,
+    ) -> None:
+        event, first, following = await self.next_run(bot, store)
+        await complete_signup(
+            bot,
+            event,
+            first,
+            self.LEADER,
+            EventRole.DPS,
+            (),
+        )
+        store.set_auto_signup(
+            event.event_id,
+            self.LEADER,
+            choice,
+            EventRole.DPS,
+            (),
+        )
+
+        assert apply_auto_signups(bot, event, following) == 0
+
+        assert store.get_signup(following.occurrence_id, self.LEADER) is None
+        stored = store.get_auto_signup(event.event_id, self.LEADER)
+        assert stored is not None
+        assert stored.choice is choice
+
+    async def test_a_one_off_event_stores_nothing_for_its_leader(
+        self,
+        bot: Any,
+        store: EventStore,
+    ) -> None:
+        event, _ = await post_new_event(bot, store, EventCategory.WVW)
+
+        assert ensure_leader_auto_signup(bot, event) is None
+
+        assert store.get_auto_signup(event.event_id, self.LEADER) is None
+
+    async def test_turning_it_on_logs_without_the_leader(
+        self,
+        bot: Any,
+        store: EventStore,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        event, _, following = await self.next_run(
+            bot,
+            store,
+            EventCategory.WVW,
+        )
+        secret = str(self.LEADER)
+        root_logger = logging.getLogger()
+        app_logger = logging.getLogger("gw2bot")
+        previous_handlers = list(root_logger.handlers)
+        previous_root_level = root_logger.level
+        previous_app_level = app_logger.level
+        try:
+            configure_logging(True, SecretRegistry((secret,)))
+
+            assert apply_auto_signups(bot, event, following) == 1
+
+            console = capsys.readouterr().err
+        finally:
+            for handler in list(root_logger.handlers):
+                root_logger.removeHandler(handler)
+                handler.close()
+            for handler in previous_handlers:
+                root_logger.addHandler(handler)
+            root_logger.setLevel(previous_root_level)
+            app_logger.setLevel(previous_app_level)
+
+        assert "Turned on a leader's automatic sign-up" in console
+        assert "source=headcount" in console
+        assert "user_id=[REDACTED]" in console
         assert secret not in console
 
 

@@ -314,13 +314,23 @@ remembered roles from the ⚙️ menu.
 
 **Leaders.** An event's leader is signed up for it when they post it. On a
 role-based event, `/event new` asks for the leader's main and flex roles before
-posting. If the leader was changed to someone else before posting, nobody is
-signed up, since only the leader can pick their roles. On a repeating event the leader is signed up for every run
-automatically, which they can turn off from the ⚙️ menu. A leader can still sign
-out, after one extra confirmation. They are then offered a member picker to
-hand the event to a new leader, which opens the `/event edit` preview with that
-member as leader, to review and save. The new leader needs the `event_create`
-role, and the leader of an event that has started cannot be changed.
+posting. If the leader was changed to someone else before posting, a role-based
+event signs nobody up, since only the leader can pick their roles; a headcount
+event still signs the leader up.
+
+On a repeating event the leader is signed up for every run automatically, ahead
+of everyone else, so a full roster never puts them on the waitlist. Their roles
+come from the last time they signed up for the event, or from the roles it
+remembers for them. This also covers events created before leaders were signed
+up, and a leader given the event by an edit or a handover. A leader with no
+roles on record for a role-based event is signed up automatically from their
+first **Sign up** on. They can turn automatic sign-up off from the ⚙️ menu.
+
+A leader can still sign out, after one extra confirmation. They are then
+offered a member picker to hand the event to a new leader, which opens the
+`/event edit` preview with that member as leader, to review and save. The new
+leader needs the `event_create` role, and the leader of an event that has
+started cannot be changed.
 
 **Mentee slot.** An event can offer one mentee slot for commander training.
 Members who sign up are asked if they want it; extra takers go on a mentee

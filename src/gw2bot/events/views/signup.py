@@ -214,10 +214,42 @@ class EventSettingsButton(
         if context is None:
             return
         event, occurrence = context
+        _fill_in_leader_auto_signup(bot, event, interaction.user.id)
         await interaction.response.send_message(
             _describe_signup_settings(bot, event, interaction.user.id),
             view=SignupSettingsView(bot, event, occurrence, interaction.user.id),
             ephemeral=True,
+        )
+
+
+def _fill_in_leader_auto_signup(
+    bot: Gw2Bot,
+    event: Event,
+    discord_user_id: int,
+) -> None:
+    """Store a leader's automatic sign-up before showing their settings.
+
+    A leader with nothing stored is signed up for the next run anyway when
+    their roles are known, so the panel would otherwise say "disabled" about
+    a sign-up that is going to happen, and its Disable button would leave
+    nothing behind to stop it. Storing it first makes the panel tell the
+    truth. A store that refuses costs the panel nothing: the next run fills
+    it in again.
+    """
+    from gw2bot.events.posting import ensure_leader_auto_signup
+
+    if discord_user_id != event.leader_discord_id or not (
+        _series_has_runs_left(bot, event)
+    ):
+        return
+    try:
+        ensure_leader_auto_signup(bot, event)
+    except SQLAlchemyError as exc:
+        LOGGER.error(
+            "Could not fill in a leader's automatic sign-up for their "
+            "settings; event_id=%s error_type=%s",
+            event.event_id,
+            type(exc).__name__,
         )
 
 
@@ -970,6 +1002,12 @@ async def _sign_out_of_event(
     await interaction.edit_original_response(content=content, view=prompt)
 
 
+LEADER_AUTO_SIGNUP_NOTE = (
+    "You lead this event, so you will be signed up for its later runs "
+    "automatically. You can turn that off from the ⚙️ menu."
+)
+
+
 LEADER_SIGN_OUT_WARNING = (
     "You are the leader of this event. Are you sure you want to sign out?"
 )
@@ -1566,6 +1604,48 @@ class SignupFlow:
         )
         return True
 
+    def _turn_on_leader_auto_signup(self) -> bool:
+        """Turn on automatic sign-up for a leader signing up for their event.
+
+        A leader is signed up for every run of their own repeating event
+        without being asked, so a leader with nothing stored gets it switched
+        on with the roles they just picked, rather than the question a member
+        is asked. Only called when nothing is stored, so a leader who turned
+        it off is asked like anyone else. Not on a series' last run, where
+        it has no later run to serve. The seat is committed by now, so a
+        store that refuses falls back to asking.
+        """
+        if (
+            self.discord_user_id != self.event.leader_discord_id
+            or self.event.repeat_frequency is RepeatFrequency.NONE
+            or self.on_last_run_of_series()
+        ):
+            return False
+        try:
+            self.bot.event_store.set_auto_signup(
+                self.event.event_id,
+                self.discord_user_id,
+                AutoSignupChoice.YES,
+                self.role,
+                self.flex_roles,
+            )
+        except SQLAlchemyError as exc:
+            LOGGER.error(
+                "Could not turn on a leader's automatic sign-up; "
+                "event_id=%s error_type=%s",
+                self.event.event_id,
+                type(exc).__name__,
+            )
+            return False
+        LOGGER.debug(
+            "Turned on automatic sign-up for a leader signing up; "
+            "event_id=%s occurrence_id=%s user_id=%s",
+            self.event.event_id,
+            self.occurrence.occurrence_id,
+            self.discord_user_id,
+        )
+        return True
+
     def roster_for_labels(self) -> list[EventSignup]:
         # The signups the role-picker labels are computed against; an edit
         # flow narrows this (see EditSignupFlow).
@@ -1687,6 +1767,14 @@ class SignupFlow:
             self.event.event_id,
             self.discord_user_id,
         )
+        if auto is None and self._turn_on_leader_auto_signup():
+            # Nothing follows for a leader: they are not asked about
+            # automatic sign-up, and never about the mentee slot.
+            await edit(
+                content=f"{content}\n\n{LEADER_AUTO_SIGNUP_NOTE}",
+                view=None,
+            )
+            return
         # A plain "No" only declines for now; just "Yes" and "No, never
         # ask again" persist across future manual signups.
         if (

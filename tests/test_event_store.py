@@ -1427,6 +1427,40 @@ class TestEventStoreSignups:
         assert loaded is not None
         assert loaded.role is EventRole.QUICKNESS_HEAL
 
+    def test_latest_event_signup_is_the_one_on_the_latest_run(
+        self,
+        store: EventStore,
+    ) -> None:
+        event = create_event(store)
+        other = create_event(store)
+        # Created out of order, so the answer cannot come from row ids.
+        later = store.create_occurrence(event.event_id, START + timedelta(days=7))
+        earlier = store.create_occurrence(event.event_id, START)
+        elsewhere = store.create_occurrence(
+            other.event_id,
+            START + timedelta(days=14),
+        )
+        for occurrence, role in (
+            (later, EventRole.QUICKNESS_DPS),
+            (earlier, EventRole.DPS),
+            (elsewhere, EventRole.ALACRITY_HEAL),
+        ):
+            store.add_signup(
+                occurrence_id=occurrence.occurrence_id,
+                discord_user_id=1,
+                role=role,
+                assigned_role=role,
+                flex_roles=(),
+                waitlisted=False,
+            )
+
+        latest = store.get_latest_event_signup(event.event_id, 1)
+
+        assert latest is not None
+        assert latest.occurrence_id == later.occurrence_id
+        assert latest.role is EventRole.QUICKNESS_DPS
+        assert store.get_latest_event_signup(event.event_id, 2) is None
+
     def test_duplicate_signup_is_rejected(self, store: EventStore) -> None:
         event = create_event(store)
         occurrence = store.create_occurrence(event.event_id, START)

@@ -94,6 +94,13 @@ result even if its read-back fails, and `_sync_auto_signup_roles` to carry
 the new roles into future runs. A failure after the declaration is saved
 does not report that edit as unsaved.
 
+`ensure_leader_auto_signup` stores a repeating event's leader's automatic
+sign-up when nothing is stored for them, from the roles they last signed up
+with or the ones the event remembers; a choice already stored is kept.
+`apply_auto_signups` calls it and seats the leader first. The ⚙️ panel and an
+edit that changes the leader call it too, so the panel shows what the next
+run will do.
+
 In `store.py`, `_delete_occurrence_dependents` and
 `_delete_event_preferences` use the caller's session. Snapshot capture stays
 before those deletes, and retirement still records the retained runs in the
