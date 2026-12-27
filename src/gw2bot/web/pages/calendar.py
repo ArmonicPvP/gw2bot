@@ -152,6 +152,105 @@ main {
   border-radius: 50%;
   background: var(--full);
 }
+/* The list is one column of days, each with its events beneath it. It is as
+   wide as a line of text needs, not as wide as the page. */
+#grid.list {
+  display: block;
+  width: 100%;
+  max-width: 48rem;
+  margin: 0 auto;
+}
+/* The day a reader is scrolling through stays named at the top. */
+.list-day h2 {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+}
+.list-day button {
+  border: 0;
+  background: transparent;
+  width: 100%;
+  padding: 0.7rem 0.2rem 0.4rem;
+  text-align: left;
+  font-size: 0.95rem;
+  font-weight: 600;
+}
+.list-day button:hover, .list-day.today button {
+  color: var(--accent-on-dark);
+}
+.list-events { padding: 0.4rem 0 0.5rem; }
+#grid.list .chip {
+  gap: 0.6rem;
+  padding: 0.5rem 0.65rem;
+  margin-bottom: 0.3rem;
+  font-size: 0.9rem;
+}
+/* Every time takes the same width so the titles line up, which the check
+   mark would undo if it stayed in front of the time. */
+#grid.list .chip .time {
+  min-width: 4.4rem;
+  font-variant-numeric: tabular-nums;
+}
+#grid.list .chip .mine-mark { order: 1; margin-left: auto; }
+.filters { position: relative; display: flex; gap: 0.25rem; }
+#filter-panel {
+  position: absolute;
+  top: calc(100% + 0.4rem);
+  left: 0;
+  /* Over the sticky day headings, under an event's details. */
+  z-index: 8;
+  width: 17rem;
+  padding: 0.6rem;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+}
+#filter-panel[hidden] { display: none; }
+#filter-search {
+  width: 100%;
+  margin: 0.5rem 0;
+  padding: 0.4rem 0.5rem;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font: inherit;
+  font-size: 0.85rem;
+  /* The dark spelling of the browser's own clear button. */
+  color-scheme: dark;
+}
+/* However many groups there are, the list scrolls inside the panel. */
+#filter-groups {
+  max-height: min(15rem, 40vh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.filter-option {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.35rem 0.3rem;
+  border-radius: 5px;
+  font-size: 0.88rem;
+  cursor: pointer;
+}
+.filter-option[hidden] { display: none; }
+.filter-option:hover { background: var(--border); }
+.filter-option input {
+  flex-shrink: 0;
+  width: 1rem;
+  height: 1rem;
+  accent-color: var(--accent);
+}
+.filter-option span { min-width: 0; overflow-wrap: anywhere; }
+#filter-none { color: var(--muted); font-size: 0.85rem; padding: 0.35rem 0.3rem; }
+#filter-search:focus-visible, .filter-option input:focus-visible {
+  outline: 2px solid var(--accent-on-dark);
+  outline-offset: 1px;
+}
 .dow {
   text-align: center;
   color: var(--muted);
@@ -341,9 +440,24 @@ main {
   outline-offset: 1px;
 }
 @media (max-width: 640px) {
-  /* Two-row header: the title is centred with the sign-out control pinned to
-     the right, and the view switch sits on its own row beneath. */
+  /* Three-row header: the title is centred with the sign-out control pinned
+     to the right, the view switch sits on its own row beneath, and the
+     filters share the last row with the profit link. */
+  header { position: relative; }
   .views { grid-column: 1 / -1; grid-row: 2; justify-self: center; }
+  .filters {
+    position: static;
+    grid-column: 1 / -1;
+    grid-row: 3;
+    justify-self: start;
+  }
+  header > a { grid-column: 1 / -1; grid-row: 3; justify-self: end; }
+  /* The panel hangs from the header and takes the screen's width. */
+  #filter-panel { left: 0.6rem; right: 0.6rem; width: auto; }
+  /* iOS zooms the whole page into a field whose text is smaller than this. */
+  #filter-search { font-size: 1rem; }
+  .filter-option { padding: 0.55rem 0.3rem; font-size: 0.95rem; }
+  #grid.list .chip { padding: 0.65rem 0.6rem; }
   /* Swiping changes the period with no other cue in the month grid, which
      shows bare day numbers, so the period label keeps the top-left corner in
      a compact form. It must not widen past its column or it would push the
@@ -401,6 +515,7 @@ main {
     <button type="button" data-view="day">Day</button>
     <button type="button" data-view="week" id="week-view">Week</button>
     <button type="button" data-view="month">Month</button>
+    <button type="button" data-view="list">List</button>
   </nav>
   <div class="controls">
     <button type="button" id="prev" aria-label="Previous period">&lsaquo;</button>
@@ -408,6 +523,21 @@ main {
     <button type="button" id="next" aria-label="Next period">&rsaquo;</button>
   </div>
   <span id="period" aria-live="polite"></span>
+  <div class="filters">
+    <button type="button" id="filter-toggle" aria-expanded="false"
+      aria-controls="filter-panel">Filters</button>
+    <button type="button" id="filter-clear" hidden>Clear all filters</button>
+    <div id="filter-panel" role="dialog" aria-label="Event filters" hidden>
+      <label class="filter-option">
+        <input type="checkbox" id="filter-mine">
+        <span>Only events I'm signed up for</span>
+      </label>
+      <input type="search" id="filter-search" placeholder="Search groups"
+        aria-label="Search groups" autocomplete="off">
+      <div id="filter-groups" role="group" aria-label="Groups"></div>
+      <p id="filter-none" role="status"></p>
+    </div>
+  </div>
   <span class="spacer"></span>
   <a href="/profit">Profit</a>
 """
@@ -430,8 +560,28 @@ main {
   var tooltip = document.getElementById("tooltip");
   var periodLabel = document.getElementById("period");
   var statusLine = document.getElementById("status");
-  var state = { view: "month", anchor: startOfDay(new Date()) };
+  var filterBox = document.querySelector(".filters");
+  var filterToggle = document.getElementById("filter-toggle");
+  var filterClear = document.getElementById("filter-clear");
+  var filterPanel = document.getElementById("filter-panel");
+  var filterMine = document.getElementById("filter-mine");
+  var filterSearch = document.getElementById("filter-search");
+  var filterGroups = document.getElementById("filter-groups");
+  var filterNone = document.getElementById("filter-none");
+  var state = {
+    view: "month",
+    anchor: startOfDay(new Date()),
+    // The chosen groups' ids, kept as text: a Discord id is larger than a
+    // JavaScript number holds exactly.
+    groups: [],
+    mine: false
+  };
   var entries = [];
+  // The groups the server offers, or null until it has first answered.
+  var knownGroups = null;
+  // Counts the loads started, so an answer that a newer click has overtaken
+  // is dropped instead of drawn over the newer one.
+  var loadSerial = 0;
   var pinnedChip = null;
   var tooltipChip = null;
   var collapseFrame = 0;
@@ -477,28 +627,136 @@ main {
       var weekStart = startOfWeek(state.anchor);
       return { start: weekStart, end: addDays(weekStart, 7) };
     }
+    if (state.view === "list") {
+      return { start: startOfDay(state.anchor), end: null };
+    }
     var first = new Date(
       state.anchor.getFullYear(), state.anchor.getMonth(), 1);
     var gridStart = startOfWeek(first);
     return { start: gridStart, end: addDays(gridStart, 42) };
   }
 
+  // The address holds the view, its date and the filters, so a refresh or a
+  // shared link opens on the same events and a plain visit shows them all. A
+  // list that starts today leaves the date out, so a bookmark of it keeps
+  // starting today.
   function readHash() {
-    var match = /^#(day|week|month)\\/(\\d{4})-(\\d{2})(?:-(\\d{2}))?$/
+    var match = /^#(day|week|month|list)(?:\\/(\\d{4})-(\\d{2})(?:-(\\d{2}))?)?(?:\\?(.*))?$/
       .exec(location.hash);
     if (!match) { return; }
     state.view = match[1];
-    state.anchor = new Date(
-      Number(match[2]), Number(match[3]) - 1, Number(match[4] || 1));
+    state.anchor = match[2]
+      ? new Date(
+          Number(match[2]), Number(match[3]) - 1, Number(match[4] || 1))
+      : startOfDay(new Date());
+    var filters = new URLSearchParams(match[5] || "");
+    state.mine = filters.get("mine") === "1";
+    state.groups = (filters.get("groups") || "").split(",").filter(
+      function (id, index, ids) {
+        return /^\\d{1,20}$/.test(id) && ids.indexOf(id) === index;
+      }).slice(0, MAX_GROUPS);
   }
   function writeHash() {
-    var value = state.view === "month"
-      ? state.anchor.getFullYear() + "-" + pad(state.anchor.getMonth() + 1)
-      : isoDate(state.anchor);
-    var hash = "#" + state.view + "/" + value;
+    var hash = "#" + state.view;
+    if (state.view === "month") {
+      hash += "/" + state.anchor.getFullYear() + "-" +
+        pad(state.anchor.getMonth() + 1);
+    } else if (state.view !== "list" || !sameDay(state.anchor, new Date())) {
+      hash += "/" + isoDate(state.anchor);
+    }
+    var filters = filterQuery();
+    if (filters) { hash += "?" + filters.slice(1); }
     if (location.hash !== hash) {
       history.replaceState(null, "", hash);
     }
+  }
+
+  // The most groups the server takes in one filter, which is also the most
+  // it can offer.
+  var MAX_GROUPS = 25;
+
+  function filterCount() {
+    return state.groups.length + (state.mine ? 1 : 0);
+  }
+  // The filters as they follow the other parameters of a request.
+  function filterQuery() {
+    return (state.groups.length ? "&groups=" + state.groups.join(",") : "") +
+      (state.mine ? "&mine=1" : "");
+  }
+
+  // A link can name a group that events no longer ping. It still filters, so
+  // it is listed for the reader to see and untick.
+  function filterOptions() {
+    if (knownGroups === null) { return []; }
+    var known = knownGroups.map(function (group) { return group.id; });
+    return knownGroups.concat(state.groups.filter(function (id) {
+      return known.indexOf(id) < 0;
+    }).map(function (id) {
+      return { id: id, name: "Unlisted group" };
+    }));
+  }
+
+  // The checkboxes are only rebuilt when the groups themselves change, so
+  // ticking one keeps its focus and the list's scroll position.
+  var drawnOptions = "";
+  function syncFilterControls() {
+    var options = filterOptions();
+    var drawing = JSON.stringify(options);
+    if (drawing !== drawnOptions) {
+      drawnOptions = drawing;
+      filterGroups.replaceChildren();
+      options.forEach(function (group) {
+        var label = el("label", "filter-option");
+        var box = el("input");
+        box.type = "checkbox";
+        box.value = group.id;
+        label.appendChild(box);
+        label.appendChild(el("span", null, group.name));
+        filterGroups.appendChild(label);
+      });
+    }
+    filterGroups.querySelectorAll("input").forEach(function (box) {
+      box.checked = state.groups.indexOf(box.value) >= 0;
+    });
+    filterMine.checked = state.mine;
+    var count = filterCount();
+    filterToggle.textContent = count ? "Filters (" + count + ")" : "Filters";
+    filterToggle.classList.toggle("active", count > 0);
+    filterClear.hidden = count === 0;
+    searchGroups();
+  }
+
+  function searchGroups() {
+    var wanted = filterSearch.value.trim().toLowerCase();
+    var labels = filterGroups.querySelectorAll("label");
+    var shown = 0;
+    labels.forEach(function (label) {
+      label.hidden = label.textContent.toLowerCase().indexOf(wanted) < 0;
+      if (!label.hidden) { shown += 1; }
+    });
+    filterNone.textContent = shown || knownGroups === null
+      ? ""
+      : labels.length
+        ? "No groups match."
+        : "No groups are set up for event pings.";
+  }
+
+  function openFilters() {
+    filterPanel.hidden = false;
+    filterToggle.setAttribute("aria-expanded", "true");
+    // On a phone, focusing the search would raise the keyboard over the list.
+    if (!isMobile()) { filterSearch.focus(); }
+  }
+  function closeFilters() {
+    if (filterPanel.hidden) { return; }
+    filterPanel.hidden = true;
+    filterToggle.setAttribute("aria-expanded", "false");
+    filterSearch.value = "";
+    searchGroups();
+  }
+  function applyFilters() {
+    syncFilterControls();
+    refresh();
   }
 
   function step(direction) {
@@ -506,6 +764,8 @@ main {
       state.anchor = addDays(state.anchor, direction);
     } else if (state.view === "week") {
       state.anchor = addDays(state.anchor, weekSpan() * direction);
+    } else if (state.view === "list") {
+      state.anchor = addDays(state.anchor, 7 * direction);
     } else {
       state.anchor = new Date(
         state.anchor.getFullYear(),
@@ -1004,13 +1264,138 @@ main {
     scroller.scrollTop = Math.max(0, pixelsFor(target) - HOUR_PX / 2);
   }
 
+  // The list loads a page at a time: the next one is asked for as soon as
+  // one of the last LIST_LOAD_AHEAD events on it scrolls into view.
+  var LIST_LOAD_AHEAD = 10;
+  var list = {
+    // Where the next page picks up, as the server named it, or null.
+    next: null,
+    loading: false,
+    // A page that failed waits for the reader rather than being asked for
+    // again on every scroll.
+    failed: false,
+    reachedLimit: false,
+    // The last day drawn and the box its events go in, which a page that
+    // starts partway through that day carries on filling.
+    day: null,
+    dayEvents: null,
+    // The event whose appearance asks for the next page.
+    trigger: null
+  };
+
+  function listDay(date) {
+    var section = el("section", "list-day");
+    if (sameDay(date, new Date())) { section.classList.add("today"); }
+    var options = { weekday: "long", month: "long", day: "numeric" };
+    if (date.getFullYear() !== new Date().getFullYear()) {
+      options.year = "numeric";
+    }
+    var name = date.toLocaleDateString(undefined, options);
+    var heading = el("h2");
+    var open = el("button", null, name);
+    open.type = "button";
+    open.title = "Open day view";
+    open.addEventListener("click", function () { openDay(date); });
+    heading.appendChild(open);
+    section.appendChild(heading);
+    list.day = date;
+    list.dayEvents = el("div", "list-events");
+    section.appendChild(list.dayEvents);
+    grid.appendChild(section);
+  }
+
+  // Draws the entries from this index on, under the days they start on. A
+  // day with no events gets no heading, because nothing asks for one.
+  function appendListEntries(from) {
+    entries.slice(from).forEach(function (entry, offset) {
+      var date = startOfDay(new Date(entry.start_epoch * 1000));
+      if (!list.day || !sameDay(list.day, date)) { listDay(date); }
+      list.dayEvents.appendChild(chipFor(entry, from + offset));
+    });
+    var chips = grid.querySelectorAll(".chip");
+    list.trigger = chips[Math.max(0, chips.length - LIST_LOAD_AHEAD)] || null;
+    renderListStatus();
+    loadMoreWhenNear();
+  }
+
+  function renderListStatus() {
+    if (list.failed) {
+      statusLine.textContent = "Could not load more events. ";
+      var retry = el("button", null, "Try again");
+      retry.type = "button";
+      retry.addEventListener("click", loadMore);
+      statusLine.appendChild(retry);
+    } else if (!entries.length) {
+      statusLine.textContent = filterCount()
+        ? "No events match your filters."
+        : "No events to list.";
+    } else if (list.reachedLimit) {
+      statusLine.textContent = "End of the list. It stops at " +
+        entries.length.toLocaleString() + " events.";
+    } else if (!list.next) {
+      statusLine.textContent = "End of the list. It covers one year.";
+    } else {
+      statusLine.textContent = list.loading ? "Loading more events\\u2026" : "";
+    }
+  }
+
+  function takeListPage(payload) {
+    list.next = payload.next;
+    list.reachedLimit = payload.reached_limit;
+  }
+
+  // Compares against the bottom edge alone, so jumping straight past the
+  // trigger - the End key, a dragged scrollbar - still loads the next page.
+  function loadMoreWhenNear() {
+    if (state.view !== "list" || !list.trigger || list.failed) { return; }
+    if (list.trigger.getBoundingClientRect().top <
+        scroller.getBoundingClientRect().bottom) {
+      loadMore();
+    }
+  }
+
+  function loadMore() {
+    if (!list.next || list.loading) { return; }
+    var serial = loadSerial;
+    list.loading = true;
+    list.failed = false;
+    renderListStatus();
+    fetchJson(listUrl() + "&after=" + list.next + "&loaded=" + entries.length)
+      .then(function (payload) {
+        if (serial !== loadSerial) { return; }
+        var from = entries.length;
+        list.loading = false;
+        entries = entries.concat(payload.entries);
+        takeListPage(payload);
+        appendListEntries(from);
+      })
+      .catch(function () {
+        if (serial !== loadSerial) { return; }
+        list.loading = false;
+        list.failed = true;
+        renderListStatus();
+      });
+  }
+
+  function listUrl() {
+    return "/api/events/list?start=" +
+      Math.floor(startOfDay(state.anchor).getTime() / 1000) + filterQuery();
+  }
+
   function render() {
-    grid.className = state.view === "month"
-      ? "month"
-      : "timegrid " + state.view;
+    grid.className = state.view === "week" || state.view === "day"
+      ? "timegrid " + state.view
+      : state.view;
     grid.replaceChildren();
     unpinTooltip();
     var range = rangeFor();
+    if (state.view === "list") {
+      list.day = null;
+      scroller.scrollTop = 0;
+      renderPeriodLabel(range);
+      appendListEntries(0);
+      return;
+    }
     if (state.view === "month") {
       var mobile = isMobile();
       dayNames.forEach(function (name, index) {
@@ -1030,7 +1415,9 @@ main {
     renderPeriodLabel(range);
     statusLine.textContent = entries.length
       ? ""
-      : "No events in this period.";
+      : filterCount()
+        ? "No events match your filters in this period."
+        : "No events in this period.";
   }
 
   function renderPeriodLabel(range) {
@@ -1045,6 +1432,9 @@ main {
         undefined, { month: "short", day: "numeric" }) + " \\u2013 " +
         last.toLocaleDateString(
           undefined, { month: "short", day: "numeric", year: "numeric" });
+    } else if (state.view === "list") {
+      periodLabel.textContent = "From " + range.start.toLocaleDateString(
+        undefined, { month: "short", day: "numeric", year: "numeric" });
     } else {
       periodLabel.textContent = state.anchor.toLocaleDateString(
         undefined,
@@ -1071,6 +1461,9 @@ main {
         : last.toLocaleDateString(undefined, { month: "short", day: "numeric" });
       text = range.start.toLocaleDateString(
         undefined, { month: "short", day: "numeric" }) + " \\u2013 " + tail;
+    } else if (state.view === "list") {
+      text = "From " + range.start.toLocaleDateString(
+        undefined, { month: "short", day: "numeric" });
     } else {
       text = state.anchor.toLocaleDateString(
         undefined, { weekday: "short", month: "short", day: "numeric" });
@@ -1173,6 +1566,9 @@ main {
     // The same box shows every event, so a long one scrolled down would
     // otherwise open the next one partway through.
     tooltip.scrollTop = 0;
+    placeTooltip(chip);
+  }
+  function placeTooltip(chip) {
     var rect = chip.getBoundingClientRect();
     var box = tooltip.getBoundingClientRect();
     var left = Math.min(
@@ -1184,6 +1580,22 @@ main {
     tooltip.style.left = Math.max(8, left) + "px";
     tooltip.style.top = top + "px";
   }
+  // The list is read by scrolling, so there the details keep to their event
+  // and close once it leaves the screen, rather than hang over other days.
+  function followListScroll() {
+    if (state.view !== "list") { return; }
+    if (tooltipChip) {
+      var rect = tooltipChip.getBoundingClientRect();
+      var frame = scroller.getBoundingClientRect();
+      if (rect.bottom < frame.top || rect.top > frame.bottom) {
+        unpinTooltip();
+      } else {
+        placeTooltip(tooltipChip);
+      }
+    }
+    loadMoreWhenNear();
+  }
+  scroller.addEventListener("scroll", followListScroll, { passive: true });
   function hideTooltip() {
     tooltip.style.display = "none";
     tooltip.classList.remove("pinned");
@@ -1330,6 +1742,9 @@ main {
   scroller.addEventListener("touchend", function (event) {
     if (!swipeTracking) { return; }
     swipeTracking = false;
+    // The list has no neighbouring period to turn to, and a slanted scroll
+    // must not throw away how far down it the reader is.
+    if (state.view === "list") { return; }
     var touch = event.changedTouches[0];
     var dx = touch.clientX - swipeStartX;
     var dy = touch.clientY - swipeStartY;
@@ -1343,24 +1758,53 @@ main {
   function refresh() {
     writeHash();
     var range = rangeFor();
+    var listing = state.view === "list";
+    loadSerial += 1;
+    var serial = loadSerial;
+    list.next = null;
+    list.loading = false;
+    list.failed = false;
+    list.reachedLimit = false;
     statusLine.textContent = "Loading\\u2026";
-    fetchJson("/api/events?start=" +
+    fetchJson(listing ? listUrl() : "/api/events?start=" +
       Math.floor(range.start.getTime() / 1000) + "&end=" +
-      Math.floor(range.end.getTime() / 1000))
+      Math.floor(range.end.getTime() / 1000) + filterQuery())
       .then(function (payload) {
+        if (serial !== loadSerial) { return; }
         entries = payload.entries || [];
+        knownGroups = payload.groups || [];
+        syncFilterControls();
+        if (listing) { takeListPage(payload); }
         render();
       })
       .catch(function () {
-        if (statusLine.textContent === "Loading\\u2026") {
+        if (serial === loadSerial &&
+            statusLine.textContent === "Loading\\u2026") {
           statusLine.textContent = "Could not load events.";
         }
       });
   }
 
+  // The list only runs forward, so it opens on today when the period on
+  // screen holds today - a month's first day would put weeks of finished
+  // events ahead of the next one - and at the start of that period otherwise.
+  function openList() {
+    if (state.view === "list") { return; }
+    var today = startOfDay(new Date());
+    var start = state.view === "month"
+      ? new Date(state.anchor.getFullYear(), state.anchor.getMonth(), 1)
+      : rangeFor().start;
+    var end = state.view === "month"
+      ? new Date(state.anchor.getFullYear(), state.anchor.getMonth() + 1, 1)
+      : rangeFor().end;
+    state.anchor = today >= start && today < end ? today : start;
+    state.view = "list";
+  }
+
   document.querySelectorAll("[data-view]").forEach(function (button) {
     button.addEventListener("click", function () {
-      state.view = button.getAttribute("data-view");
+      var view = button.getAttribute("data-view");
+      if (view === "list") { openList(); } else { state.view = view; }
       syncViewButtons();
       refresh();
     });
@@ -1386,8 +1830,48 @@ main {
     state.anchor = startOfDay(new Date());
     refresh();
   });
+  filterToggle.addEventListener("click", function () {
+    if (filterPanel.hidden) { openFilters(); } else { closeFilters(); }
+  });
+  filterClear.addEventListener("click", function () {
+    state.groups = [];
+    state.mine = false;
+    // The button hides itself, so focus moves to the one that stays.
+    filterToggle.focus();
+    applyFilters();
+  });
+  filterMine.addEventListener("change", function () {
+    state.mine = filterMine.checked;
+    applyFilters();
+  });
+  filterGroups.addEventListener("change", function (event) {
+    var id = event.target.value;
+    state.groups = state.groups.filter(function (group) {
+      return group !== id;
+    });
+    if (event.target.checked) { state.groups.push(id); }
+    applyFilters();
+  });
+  filterSearch.addEventListener("input", searchGroups);
+  filterBox.addEventListener("keydown", function (event) {
+    if (event.key !== "Escape" || filterPanel.hidden) { return; }
+    event.preventDefault();
+    closeFilters();
+    filterToggle.focus();
+  });
+  // A press or a tab stop anywhere else closes the panel. The press is caught
+  // on its way down because a click on an event never reaches the document.
+  document.addEventListener("pointerdown", function (event) {
+    if (!filterBox.contains(event.target)) { closeFilters(); }
+  }, true);
+  filterBox.addEventListener("focusout", function (event) {
+    if (event.relatedTarget && !filterBox.contains(event.relatedTarget)) {
+      closeFilters();
+    }
+  });
   window.addEventListener("hashchange", function () {
     readHash();
+    syncFilterControls();
     syncViewButtons();
     refresh();
   });
@@ -1395,12 +1879,20 @@ main {
   // view labels, so re-sync and reload whenever it flips.
   mobileQuery.addEventListener("change", function () {
     syncViewButtons();
+    // The list is laid out the same at any width, so turning a phone keeps
+    // the reader's place in it.
+    if (state.view === "list") {
+      renderPeriodLabel(rangeFor());
+      return;
+    }
     refresh();
   });
   window.addEventListener("resize", scheduleMonthCollapse);
+  window.addEventListener("resize", loadMoreWhenNear);
 
   showWhoami();
   readHash();
+  syncFilterControls();
   syncViewButtons();
   refresh();
 })();

@@ -33,6 +33,7 @@ from gw2bot.web.pages.shared import (
     compact_script,
     compact_style,
 )
+from gw2bot.settings.definitions import MAX_EVENT_PING_ROLES
 from gw2bot.web.server import MAX_CUSTOM_WINDOW_SECONDS
 from gw2bot.web.pages.profit import (
     PAGE_SIZE_DEFAULT,
@@ -1523,10 +1524,15 @@ class TestPalette:
     def test_the_fill_shade_never_draws_text_or_lines(self) -> None:
         # --accent is too dark to read as text or show as an outline on the
         # panels, so it is only ever the fill and edge of a filled control.
+        # accent-color is the fill of a ticked checkbox.
         for page in ALL_PAGES:
             properties = re.findall(r"([\w-]+):\s*var\(--accent\)", page)
             assert properties
-            assert set(properties) <= {"background", "border-color"}
+            assert set(properties) <= {
+                "accent-color",
+                "background",
+                "border-color",
+            }
 
     def test_the_purple_meets_wcag_aa_on_the_panels_it_sits_on(self) -> None:
         tokens = self._tokens()
@@ -1794,6 +1800,68 @@ class TestCalendarMobile:
         assert 'undefined, { month: "short", year: "numeric" });' in (
             CALENDAR_PAGE
         )
+
+
+class TestCalendarFilters:
+    def test_offers_a_searchable_scrolling_checkbox_list(self) -> None:
+        assert 'type="search" id="filter-search"' in CALENDAR_PAGE
+        assert 'box.type = "checkbox";' in CALENDAR_PAGE
+        rule = re.search(r"#filter-groups \{(.*?)\}", CALENDAR_PAGE, re.S)
+        assert rule is not None
+        assert "max-height:" in rule.group(1)
+        assert "overflow-y: auto;" in rule.group(1)
+
+    def test_clear_button_shows_only_while_a_filter_is_on(self) -> None:
+        assert (
+            '<button type="button" id="filter-clear" hidden>'
+            "Clear all filters</button>" in CALENDAR_PAGE
+        )
+        assert "filterClear.hidden = count === 0;" in CALENDAR_PAGE
+
+    def test_every_view_sends_the_filters(self) -> None:
+        assert (
+            "Math.floor(range.end.getTime() / 1000) + filterQuery())"
+            in CALENDAR_PAGE
+        )
+        assert (
+            "Math.floor(startOfDay(state.anchor).getTime() / 1000)"
+            " + filterQuery();" in CALENDAR_PAGE
+        )
+
+    def test_an_overtaken_answer_is_dropped(self) -> None:
+        # Two quick ticks start two loads, and the first may answer last.
+        assert (
+            CALENDAR_PAGE.count("if (serial !== loadSerial) { return; }") == 3
+        )
+
+    def test_group_limit_matches_the_servers(self) -> None:
+        assert f"var MAX_GROUPS = {MAX_EVENT_PING_ROLES};" in CALENDAR_PAGE
+
+    def test_search_is_large_enough_not_to_zoom_ios(self) -> None:
+        mobile = CALENDAR_PAGE.split("@media (max-width: 640px)", 1)[1]
+        assert "#filter-search { font-size: 1rem; }" in mobile
+
+
+class TestCalendarList:
+    def test_list_is_one_of_the_views(self) -> None:
+        assert (
+            '<button type="button" data-view="list">List</button>'
+            in CALENDAR_PAGE
+        )
+        assert "/^#(day|week|month|list)" in CALENDAR_PAGE
+
+    def test_next_page_loads_ten_events_from_the_end(self) -> None:
+        assert "var LIST_LOAD_AHEAD = 10;" in CALENDAR_PAGE
+        assert "chips.length - LIST_LOAD_AHEAD" in CALENDAR_PAGE
+
+    def test_a_failed_page_waits_for_the_reader(self) -> None:
+        assert "|| list.failed) { return; }" in CALENDAR_PAGE
+        assert 'el("button", null, "Try again")' in CALENDAR_PAGE
+
+    def test_swiping_does_not_restart_the_list(self) -> None:
+        touchend = CALENDAR_PAGE.split('addEventListener("touchend"', 1)[1]
+        guard = touchend.index('if (state.view === "list") { return; }')
+        assert guard < touchend.index("step(dx < 0 ? 1 : -1);")
 
 
 class TestFoodPage:

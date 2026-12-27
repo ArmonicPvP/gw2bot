@@ -258,6 +258,10 @@ class FakeGuild:
     def __init__(self):
         self.members: dict[int, object] = {}
         self.fetch_member = AsyncMock(side_effect=not_found_error())
+        self.roles: dict[int, SimpleNamespace] = {}
+
+    def get_role(self, role_id: int) -> SimpleNamespace | None:
+        return self.roles.get(role_id)
 
     def get_member(self, user_id: int) -> object | None:
         return self.members.get(user_id)
@@ -1279,6 +1283,197 @@ class TestEventsApi:
         )
 
         assert response.status == 400
+
+
+class TestCalendarFilters:
+    STRIKES = 1234567890123456789
+    RAIDS = 1234567890123456790
+    START = datetime(2027, 1, 1, tzinfo=UTC)
+
+    @pytest.fixture(autouse=True)
+    def groups(self, bot: FakeBot, guild: FakeGuild, store: EventStore):
+        """Two pingable groups, each with a daily event."""
+        guild.roles = {
+            role_id: SimpleNamespace(id=role_id, name=name)
+            for role_id, name in (
+                (self.STRIKES, "[GW2] Strikes Ping"),
+                (self.RAIDS, "[GW2] Raids Ping"),
+                (3, "[GW2] Not Listed Ping"),
+            )
+        }
+        bot._config = replace(
+            bot._config,
+            # The last one was deleted from the server.
+            event_ping_role_ids=(self.STRIKES, self.RAIDS, 4),
+        )
+        for title, role_id in (("Strike", self.STRIKES), ("Raid", self.RAIDS)):
+            start = self.START + timedelta(hours=20)
+            event = store.create_event(
+                category=EventCategory.RAID,
+                title=title,
+                description="",
+                channel_id=1,
+                leader_discord_id=42,
+                start_time=start,
+                duration_minutes=90,
+                repeat_frequency=RepeatFrequency.DAILY,
+                repeat_days=(),
+                ping_role_ids=(role_id,),
+            )
+            occurrence = store.create_occurrence(event.event_id, start)
+            if title == "Raid":
+                store.add_signup(
+                    occurrence_id=occurrence.occurrence_id,
+                    discord_user_id=SESSION_USER_ID,
+                    role=EventRole.DPS,
+                    assigned_role=EventRole.DPS,
+                    flex_roles=(),
+                    waitlisted=False,
+                )
+
+    async def _get(
+        self,
+        client: TestClient,
+        path: str,
+        **params: str,
+    ) -> aiohttp.ClientResponse:
+        params.setdefault("start", str(int(self.START.timestamp())))
+        return await client.get(
+            path,
+            params=params,
+            headers={"Cookie": f"{auth.SESSION_COOKIE}={session_cookie()}"},
+        )
+
+    async def _range(self, client: TestClient, **params: str) -> list[str]:
+        end = self.START + timedelta(days=2)
+        response = await self._get(
+            client,
+            "/api/events",
+            end=str(int(end.timestamp())),
+            **params,
+        )
+        assert response.status == 200
+        return [entry["title"] for entry in (await response.json())["entries"]]
+
+    async def test_both_reads_offer_the_pingable_groups(
+        self,
+        client: TestClient,
+    ) -> None:
+        end = str(int((self.START + timedelta(days=1)).timestamp()))
+        for response in (
+            await self._get(client, "/api/events", end=end),
+            await self._get(client, "/api/events/list"),
+        ):
+            # In name order, without the prefix and suffix, and only the ones
+            # /settings roles event_ping lists that still exist. The ids are
+            # text because a JSON number cannot carry them exactly.
+            assert (await response.json())["groups"] == [
+                {"id": str(self.RAIDS), "name": "Raids"},
+                {"id": str(self.STRIKES), "name": "Strikes"},
+            ]
+
+    async def test_groups_follow_the_setting_without_a_restart(
+        self,
+        client: TestClient,
+        bot: FakeBot,
+    ) -> None:
+        bot._config = replace(bot._config, event_ping_role_ids=(self.RAIDS,))
+
+        response = await self._get(client, "/api/events/list")
+
+        assert [
+            group["name"] for group in (await response.json())["groups"]
+        ] == ["Raids"]
+
+    async def test_range_is_filtered(self, client: TestClient) -> None:
+        both = f"{self.STRIKES},{self.RAIDS}"
+
+        assert len(await self._range(client)) == 4
+        assert await self._range(client, groups=str(self.STRIKES)) == [
+            "Strike",
+            "Strike",
+        ]
+        assert len(await self._range(client, groups=both)) == 4
+        assert await self._range(client, mine="1") == ["Raid"]
+        assert (
+            await self._range(client, mine="1", groups=str(self.STRIKES)) == []
+        )
+
+    async def test_list_pages_to_the_next_events(
+        self,
+        client: TestClient,
+    ) -> None:
+        first = await (await self._get(client, "/api/events/list")).json()
+        second = await (
+            await self._get(
+                client,
+                "/api/events/list",
+                after=first["next"],
+                loaded="50",
+            )
+        ).json()
+
+        assert len(first["entries"]) == len(second["entries"]) == 50
+        assert not first["reached_limit"]
+        keys = [
+            (entry["start_epoch"], entry["event_id"])
+            for entry in first["entries"] + second["entries"]
+        ]
+        assert keys == sorted(set(keys))
+
+    async def test_list_is_filtered(self, client: TestClient) -> None:
+        response = await self._get(
+            client,
+            "/api/events/list",
+            groups=str(self.STRIKES),
+        )
+
+        entries = (await response.json())["entries"]
+        assert len(entries) == 50
+        assert {entry["title"] for entry in entries} == {"Strike"}
+
+    @pytest.mark.parametrize("groups", ["abc", "1,", "-1", "1," * 25 + "1"])
+    async def test_rejects_malformed_groups(
+        self,
+        client: TestClient,
+        groups: str,
+    ) -> None:
+        end = str(int((self.START + timedelta(days=1)).timestamp()))
+        for response in (
+            await self._get(client, "/api/events", end=end, groups=groups),
+            await self._get(client, "/api/events/list", groups=groups),
+        ):
+            assert response.status == 400
+
+    @pytest.mark.parametrize(
+        "params",
+        [
+            {"start": "abc"},
+            {"start": "9" * 30},
+            {"start": str(int(datetime(9999, 6, 1, tzinfo=UTC).timestamp()))},
+            {"loaded": "x"},
+            {"loaded": "-1"},
+            {"loaded": "1000"},
+            {"after": "123"},
+            {"after": "a.b"},
+            # Before the list begins, and past where it ends.
+            {"after": "0.1"},
+            {"after": "99999999999.1"},
+        ],
+    )
+    async def test_rejects_malformed_list_requests(
+        self,
+        client: TestClient,
+        params: dict[str, str],
+    ) -> None:
+        response = await self._get(client, "/api/events/list", **params)
+
+        assert response.status == 400
+
+    async def test_list_needs_a_session(self, client: TestClient) -> None:
+        response = await client.get("/api/events/list", params={"start": "0"})
+
+        assert response.status == 401
 
 
 class TestProfitPage:

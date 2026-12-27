@@ -13,12 +13,21 @@ from gw2bot.events.models import (
 )
 from gw2bot.events.store import EventStore
 from gw2bot.web.calendar import (
+    LIST_HORIZON,
+    LIST_MAX_ENTRIES,
+    LIST_PAGE_SIZE,
     PROJECTED_STATUS,
     PROJECTION_ENTRY_CAP,
     PROJECTION_STEP_CAP,
+    CalendarEntry,
+    EntryFilter,
+    EventListPage,
+    ListCursor,
     RoleTally,
     ViewerSignup,
     calendar_entries,
+    event_list_page,
+    ping_group_label,
 )
 
 UTC_ZONE = ZoneInfo("UTC")
@@ -1026,3 +1035,267 @@ class TestProjectedEntries:
 
         projected = [entry for entry in entries if entry.projected]
         assert len(projected) == PROJECTION_ENTRY_CAP
+
+
+class TestPingGroupLabel:
+    @pytest.mark.parametrize(
+        ("role_name", "label"),
+        [
+            ("[GW2] Strikes Ping", "Strikes"),
+            ("[gw2]  Raid Training  ping", "Raid Training"),
+            ("[GW2] Fractals Pings", "Fractals"),
+            ("[GW2] Strikes", "Strikes"),
+            # Officers can list any role, so one named another way is kept.
+            ("Raiders [GW2]", "Raiders [GW2]"),
+            ("WvW", "WvW"),
+            # Only the whole last word is the suffix.
+            ("[GW2] Camping", "Camping"),
+            ("Ping", "Ping"),
+            ("[GW2]", "[GW2]"),
+        ],
+    )
+    def test_keeps_only_the_group(self, role_name: str, label: str) -> None:
+        assert ping_group_label(role_name) == label
+
+
+VIEWER_ID = 7
+STRIKES, RAIDS, WVW = 11, 22, 33
+
+
+class TestEntryFilter:
+    @staticmethod
+    def _titles(store: EventStore, entry_filter: EntryFilter) -> list[str]:
+        return [
+            entry.title
+            for entry in calendar_entries(
+                store,
+                UTC_ZONE,
+                datetime(2027, 1, 1, tzinfo=UTC),
+                datetime(2027, 1, 15, tzinfo=UTC),
+                NOW,
+                viewer_discord_id=VIEWER_ID,
+                entry_filter=entry_filter,
+            )
+        ]
+
+    @pytest.fixture
+    def filled(self, store: EventStore) -> EventStore:
+        """A run per group, one for two groups, and one that pings nobody."""
+        for day, (title, roles) in enumerate(
+            [
+                ("Strike", (STRIKES,)),
+                ("Raid", (RAIDS,)),
+                ("Both", (STRIKES, RAIDS)),
+                ("Quiet", ()),
+            ],
+            start=1,
+        ):
+            start = datetime(2027, 1, day, 20, 0, tzinfo=UTC)
+            event = create_event(
+                store,
+                title=title,
+                start_time=start,
+                ping_role_ids=roles,
+            )
+            occurrence = store.create_occurrence(event.event_id, start)
+            if title in {"Raid", "Quiet"}:
+                store.add_signup(
+                    occurrence_id=occurrence.occurrence_id,
+                    discord_user_id=VIEWER_ID,
+                    role=EventRole.DPS,
+                    # Waitlisted on one of them, which counts as signed up.
+                    assigned_role=EventRole.DPS if title == "Raid" else None,
+                    flex_roles=(),
+                    waitlisted=title == "Quiet",
+                )
+        return store
+
+    @pytest.mark.parametrize(
+        ("entry_filter", "titles"),
+        [
+            (EntryFilter(), ["Strike", "Raid", "Both", "Quiet"]),
+            (EntryFilter(frozenset({STRIKES})), ["Strike", "Both"]),
+            (
+                EntryFilter(frozenset({STRIKES, RAIDS})),
+                ["Strike", "Raid", "Both"],
+            ),
+            (EntryFilter(frozenset({WVW})), []),
+            (EntryFilter(signed_up_only=True), ["Raid", "Quiet"]),
+            (EntryFilter(frozenset({RAIDS}), True), ["Raid"]),
+        ],
+    )
+    def test_shows_only_what_was_asked_for(
+        self,
+        filled: EventStore,
+        entry_filter: EntryFilter,
+        titles: list[str],
+    ) -> None:
+        assert self._titles(filled, entry_filter) == titles
+
+    def test_projected_runs_are_filtered_like_posted_ones(
+        self,
+        store: EventStore,
+    ) -> None:
+        start = datetime(2027, 1, 1, 20, 0, tzinfo=UTC)
+        for title, role_id in (("Strike", STRIKES), ("Raid", RAIDS)):
+            event = create_event(
+                store,
+                title=title,
+                start_time=start,
+                repeat_frequency=RepeatFrequency.WEEKLY,
+                repeat_days=(start.weekday(),),
+                ping_role_ids=(role_id,),
+            )
+            store.create_occurrence(event.event_id, start)
+            if title == "Raid":
+                store.set_auto_signup(
+                    event.event_id,
+                    VIEWER_ID,
+                    AutoSignupChoice.YES,
+                    EventRole.DPS,
+                    (),
+                )
+
+        assert self._titles(store, EntryFilter(frozenset({STRIKES}))) == [
+            "Strike",
+            "Strike",
+        ]
+        # The first run was posted without them, so only the projection their
+        # automatic sign-up will seat them on is theirs.
+        assert self._titles(store, EntryFilter(signed_up_only=True)) == [
+            "Raid"
+        ]
+
+
+class TestEventListPage:
+    @staticmethod
+    def _page(
+        store: EventStore,
+        after: ListCursor | None = None,
+        loaded: int = 0,
+        entry_filter: EntryFilter = EntryFilter(),
+    ) -> EventListPage:
+        return event_list_page(
+            store,
+            UTC_ZONE,
+            NOW,
+            NOW,
+            after=after,
+            loaded=loaded,
+            entry_filter=entry_filter,
+        )
+
+    def _whole_list(self, store: EventStore) -> list[list[CalendarEntry]]:
+        pages: list[list[CalendarEntry]] = []
+        after: ListCursor | None = None
+        while True:
+            page = self._page(store, after, sum(map(len, pages)))
+            pages.append(list(page.entries))
+            after = page.next_cursor
+            if after is None:
+                return pages
+
+    @staticmethod
+    def _daily(store: EventStore, count: int, **overrides: object) -> None:
+        for _ in range(count):
+            start = datetime(2027, 1, 1, 20, 0, tzinfo=UTC)
+            event = create_event(
+                store,
+                start_time=start,
+                repeat_frequency=RepeatFrequency.DAILY,
+                **overrides,
+            )
+            store.create_occurrence(event.event_id, start)
+
+    def test_pages_cover_a_year_without_gaps_or_repeats(
+        self,
+        store: EventStore,
+    ) -> None:
+        # Two runs share every start, and a weekly third shifts them, so page
+        # edges fall between runs that only their event id tells apart.
+        self._daily(store, 2)
+        start = datetime(2027, 1, 1, 20, 0, tzinfo=UTC)
+        weekly = create_event(
+            store,
+            start_time=start,
+            repeat_frequency=RepeatFrequency.WEEKLY,
+            repeat_days=(start.weekday(),),
+        )
+        store.create_occurrence(weekly.event_id, start)
+
+        pages = self._whole_list(store)
+
+        assert {len(page) for page in pages[:-1]} == {LIST_PAGE_SIZE}
+        positions = [
+            (entry.start_epoch, entry.event_id)
+            for page in pages
+            for entry in page
+        ]
+        assert positions == sorted(set(positions))
+        # A year holds 53 of the weekday it starts on.
+        assert len(positions) == 2 * LIST_HORIZON.days + 53
+
+    def test_stops_at_the_entry_limit(self, store: EventStore) -> None:
+        self._daily(store, 4)
+
+        pages = self._whole_list(store)
+        last = pages[-1][-1]
+        final = self._page(
+            store,
+            (pages[-2][-1].start_epoch, pages[-2][-1].event_id),
+            LIST_MAX_ENTRIES - LIST_PAGE_SIZE,
+        )
+
+        assert sum(map(len, pages)) == LIST_MAX_ENTRIES
+        assert final.entries[-1] == last
+        assert final.next_cursor is None
+        assert final.reached_limit
+
+    def test_a_filter_still_fills_the_page(self, store: EventStore) -> None:
+        self._daily(store, 2, ping_role_ids=(RAIDS,))
+        start = datetime(2027, 1, 1, 21, 0, tzinfo=UTC)
+        weekly = create_event(
+            store,
+            start_time=start,
+            repeat_frequency=RepeatFrequency.WEEKLY,
+            repeat_days=(start.weekday(),),
+            ping_role_ids=(STRIKES,),
+        )
+        store.create_occurrence(weekly.event_id, start)
+
+        page = self._page(
+            store,
+            entry_filter=EntryFilter(frozenset({STRIKES})),
+        )
+
+        assert len(page.entries) == LIST_PAGE_SIZE
+        assert {entry.event_id for entry in page.entries} == {weekly.event_id}
+
+    def test_a_cancelled_run_does_not_shift_the_next_page(
+        self,
+        store: EventStore,
+    ) -> None:
+        event = create_event(store)
+        runs = [
+            store.create_occurrence(
+                event.event_id,
+                NOW + timedelta(hours=hour),
+            )
+            for hour in range(LIST_PAGE_SIZE + 5)
+        ]
+        first = self._page(store)
+        store.delete_occurrence(runs[3].occurrence_id)
+
+        second = self._page(store, first.next_cursor, len(first.entries))
+
+        assert [entry.occurrence_id for entry in second.entries] == [
+            run.occurrence_id for run in runs[LIST_PAGE_SIZE:]
+        ]
+        assert second.next_cursor is None
+        assert not second.reached_limit
+
+    def test_an_empty_calendar_is_one_empty_page(
+        self,
+        store: EventStore,
+    ) -> None:
+        assert self._page(store) == EventListPage((), None, False)
