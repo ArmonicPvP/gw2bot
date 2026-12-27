@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from gw2bot.events.formatting import next_occurrence_start
@@ -35,6 +36,34 @@ PROJECTION_STEP_CAP = 4000
 # Bound on entries projected per event. The API caps a range at 62 days, so
 # even a daily repeat cannot legitimately exceed this.
 PROJECTION_ENTRY_CAP = 100
+
+# How many events the list view loads at a time.
+LIST_PAGE_SIZE = 50
+
+# Where the list view stops: a repeating event has no end of its own, so
+# without these the list would never reach its last page.
+LIST_HORIZON = timedelta(days=365)
+LIST_MAX_ENTRIES = 1000
+
+# How much of the calendar one step towards a full page reads. Well inside
+# what PROJECTION_ENTRY_CAP allows a daily repeat, so the cap never drops a
+# run from the list.
+LIST_WINDOW = timedelta(days=31)
+
+# What an event ping role's name carries besides the group it is for.
+_GROUP_PREFIX = re.compile(r"^\s*\[GW2\]\s*", re.IGNORECASE)
+_GROUP_SUFFIX = re.compile(r"\s+pings?\s*$", re.IGNORECASE)
+
+
+def ping_group_label(role_name: str) -> str:
+    """The group an event ping role stands for, as the filter names it.
+
+    "[GW2] Strikes Ping" is shown as "Strikes". A role is offered because
+    /settings roles event_ping lists it and not because of its name, so one
+    named any other way keeps the name it has.
+    """
+    label = _GROUP_SUFFIX.sub("", _GROUP_PREFIX.sub("", role_name)).strip()
+    return label or role_name.strip()
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,6 +179,30 @@ class CalendarEntry:
     # The member asking, when they are on this run's roster - or, on a
     # projection, when their automatic sign-up will put them on it.
     viewer_signup: ViewerSignup | None
+    # The roles the event pings, which are the groups the page filters by.
+    ping_role_ids: tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class EntryFilter:
+    """Which of the calendar's entries the reader asked to see."""
+
+    # An event is shown when it pings any of these. Empty shows every event,
+    # including the ones that ping nobody.
+    ping_role_ids: frozenset[int] = frozenset()
+    # Only the runs marked as the reader's: seated, waitlisted, or to be
+    # joined by their automatic sign-up.
+    signed_up_only: bool = False
+
+    def matches(self, entry: CalendarEntry) -> bool:
+        if self.signed_up_only and entry.viewer_signup is None:
+            return False
+        return not self.ping_role_ids or not self.ping_role_ids.isdisjoint(
+            entry.ping_role_ids
+        )
+
+
+NO_FILTER = EntryFilter()
 
 
 def _projected_entry(
@@ -175,6 +228,7 @@ def _projected_entry(
         roles=role_tallies(capacity, count_roster([])),
         capacity_total=capacity.total,
         viewer_signup=viewer_signup,
+        ping_role_ids=event.ping_role_ids,
     )
 
 
@@ -186,12 +240,14 @@ def calendar_entries(
     now: datetime,
     *,
     viewer_discord_id: int | None = None,
+    entry_filter: EntryFilter = NO_FILTER,
 ) -> list[CalendarEntry]:
     """Every run between the range's edges, posted or projected.
 
     ``viewer_discord_id`` is the member the calendar is drawn for, whose own
     signups are marked on the runs they are on, and whose automatic sign-ups
     are marked on the projections they will be put on; None marks none.
+    ``entry_filter`` leaves out the runs they did not ask for.
     """
     entries: dict[tuple[int, int], CalendarEntry] = {}
 
@@ -232,6 +288,7 @@ def calendar_entries(
             roles=role_tallies(capacity, counts),
             capacity_total=capacity.total,
             viewer_signup=_viewer_signup(signups, viewer_discord_id),
+            ping_role_ids=event.ping_role_ids,
         )
 
     projected = 0
@@ -308,12 +365,16 @@ def calendar_entries(
                 event.event_id,
             )
 
-    results = sorted(entries.values(), key=lambda entry: entry.start_epoch)
+    results = sorted(
+        filter(entry_filter.matches, entries.values()),
+        key=lambda entry: entry.start_epoch,
+    )
     LOGGER.debug(
-        "Computed calendar entries; materialized=%s projected=%s total=%s "
-        "signed_up=%s automatic=%s",
+        "Computed calendar entries; materialized=%s projected=%s "
+        "filtered_out=%s total=%s signed_up=%s automatic=%s",
         len(materialized),
         projected,
+        len(entries) - len(results),
         len(results),
         sum(1 for entry in results if entry.viewer_signup is not None),
         sum(
@@ -324,3 +385,95 @@ def calendar_entries(
         ),
     )
     return results
+
+
+# Where a list page leaves off: the start and event id of its last entry,
+# which together name one run and order the list.
+ListCursor = tuple[int, int]
+
+
+@dataclass(frozen=True, slots=True)
+class EventListPage:
+    """One page of the list view, and whether another follows it."""
+
+    entries: tuple[CalendarEntry, ...]
+    # Where the next page picks up, or None on the last one.
+    next_cursor: ListCursor | None
+    # True when the list stops at LIST_MAX_ENTRIES with events still to come.
+    reached_limit: bool
+
+
+def _list_position(entry: CalendarEntry) -> ListCursor:
+    return (entry.start_epoch, entry.event_id)
+
+
+def event_list_page(
+    store: EventStore,
+    timezone: ZoneInfo,
+    list_start: datetime,
+    now: datetime,
+    *,
+    after: ListCursor | None = None,
+    loaded: int = 0,
+    viewer_discord_id: int | None = None,
+    entry_filter: EntryFilter = NO_FILTER,
+) -> EventListPage:
+    """The next LIST_PAGE_SIZE matching runs from ``list_start`` on.
+
+    ``after`` is where the page before this one left off and ``loaded`` how
+    many runs came before it. A position rather than a count finds the page,
+    so a run posted or cancelled while the reader scrolls neither repeats a
+    row nor skips one. The calendar is read a window at a time until the page
+    is full, so a filter matching few runs still answers with a full page
+    rather than whatever happened to fall in the first weeks.
+    """
+    horizon = list_start + LIST_HORIZON
+    size = min(LIST_PAGE_SIZE, LIST_MAX_ENTRIES - loaded)
+    window_start = (
+        list_start
+        if after is None
+        else max(list_start, datetime.fromtimestamp(after[0], UTC))
+    )
+    found: list[CalendarEntry] = []
+    windows = 0
+    # One more than the page holds says whether another page follows.
+    while len(found) <= size and window_start < horizon:
+        window_end = min(window_start + LIST_WINDOW, horizon)
+        found.extend(
+            entry
+            for entry in sorted(
+                calendar_entries(
+                    store,
+                    timezone,
+                    window_start,
+                    window_end,
+                    now,
+                    viewer_discord_id=viewer_discord_id,
+                    entry_filter=entry_filter,
+                ),
+                key=_list_position,
+            )
+            if after is None or _list_position(entry) > after
+        )
+        window_start = window_end
+        windows += 1
+
+    entries = tuple(found[:size])
+    more = len(found) > size
+    reached_limit = more and loaded + size >= LIST_MAX_ENTRIES
+    LOGGER.debug(
+        "Computed event list page; loaded=%s entries=%s windows=%s more=%s "
+        "reached_limit=%s",
+        loaded,
+        len(entries),
+        windows,
+        more,
+        reached_limit,
+    )
+    return EventListPage(
+        entries=entries,
+        next_cursor=(
+            _list_position(entries[-1]) if more and not reached_limit else None
+        ),
+        reached_limit=reached_limit,
+    )

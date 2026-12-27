@@ -70,9 +70,19 @@ from gw2bot.profit.service import (
 )
 
 from gw2bot.roster import ROSTER_RANGES, RosterEvent, build_roster_series
+from gw2bot.settings.definitions import MAX_EVENT_PING_ROLES
 from gw2bot.version import __version__
 from gw2bot.web import auth
-from gw2bot.web.calendar import CalendarEntry, calendar_entries
+from gw2bot.web.calendar import (
+    LIST_HORIZON,
+    LIST_MAX_ENTRIES,
+    CalendarEntry,
+    EntryFilter,
+    ListCursor,
+    calendar_entries,
+    event_list_page,
+    ping_group_label,
+)
 from gw2bot.web.pages import (
     CALENDAR_PAGE,
     EVENTS_OFFICER_ONLY_PAGE,
@@ -300,6 +310,7 @@ class WebServer:
                 web.get("/api/me", self._me),
                 web.get("/healthz", self._healthz),
                 web.get("/api/events", self._events),
+                web.get("/api/events/list", self._event_list),
                 web.get("/admin/food", self._food),
                 web.get("/api/food", self._food_data),
                 # POST, not GET: it writes what a restock cost, and the
@@ -2440,6 +2451,9 @@ class WebServer:
         ):
             LOGGER.debug("Rejected calendar range request; reason=span")
             return self._json({"error": "invalid range"}, status=400)
+        entry_filter = self._requested_entry_filter(request)
+        if entry_filter is None:
+            return self._json({"error": "invalid filter"}, status=400)
 
         session = request[SESSION_KEY]
         # calendar_entries is synchronous SQLite plus a bounded but non-trivial
@@ -2456,18 +2470,131 @@ class WebServer:
             range_end,
             datetime.now(UTC),
             viewer_discord_id=session.user_id,
+            entry_filter=entry_filter,
         )
-        names = await self._display_names(
-            {entry.leader_discord_id for entry in entries}
-        )
-        payload = [self._serialize_entry(entry, names) for entry in entries]
+        payload = await self._serialize_entries(entries)
         LOGGER.debug(
             "Served calendar range; days=%s entries=%s projected=%s",
             (range_end - range_start).days,
             len(payload),
             sum(1 for entry in entries if entry.projected),
         )
-        return self._json({"entries": payload})
+        return self._json(
+            {"entries": payload, "groups": self._ping_groups()}
+        )
+
+    async def _event_list(self, request: web.Request) -> web.StreamResponse:
+        """One page of the calendar's list view."""
+        try:
+            list_start = datetime.fromtimestamp(
+                int(request.query["start"]),
+                UTC,
+            )
+            # Refuses a start whose last page no calendar can hold.
+            list_end = list_start + LIST_HORIZON
+            loaded = int(request.query.get("loaded", "0"))
+            after = self._requested_list_cursor(request)
+        except (KeyError, ValueError, OverflowError, OSError):
+            LOGGER.debug("Rejected event list request; reason=malformed")
+            return self._json({"error": "invalid list"}, status=400)
+        if not 0 <= loaded < LIST_MAX_ENTRIES or (
+            after is not None
+            and not list_start.timestamp() <= after[0] < list_end.timestamp()
+        ):
+            LOGGER.debug("Rejected event list request; reason=position")
+            return self._json({"error": "invalid list"}, status=400)
+        entry_filter = self._requested_entry_filter(request)
+        if entry_filter is None:
+            return self._json({"error": "invalid filter"}, status=400)
+
+        # Off the event loop for the reason the range query is.
+        page = await asyncio.to_thread(
+            event_list_page,
+            self._bot.event_store,
+            self._bot.event_timezone,
+            list_start,
+            datetime.now(UTC),
+            after=after,
+            loaded=loaded,
+            viewer_discord_id=request[SESSION_KEY].user_id,
+            entry_filter=entry_filter,
+        )
+        payload = await self._serialize_entries(page.entries)
+        LOGGER.debug(
+            "Served event list page; loaded=%s entries=%s more=%s",
+            loaded,
+            len(payload),
+            page.next_cursor is not None,
+        )
+        return self._json(
+            {
+                "entries": payload,
+                "groups": self._ping_groups(),
+                "next": (
+                    None
+                    if page.next_cursor is None
+                    else f"{page.next_cursor[0]}.{page.next_cursor[1]}"
+                ),
+                "reached_limit": page.reached_limit,
+            }
+        )
+
+    @staticmethod
+    def _requested_list_cursor(request: web.Request) -> ListCursor | None:
+        """Where the list picks up, or None for its first page.
+
+        Raises ValueError for anything but the position a page answered with.
+        """
+        raw = request.query.get("after")
+        if raw is None:
+            return None
+        start_epoch, event_id = raw.split(".")
+        return (int(start_epoch), int(event_id))
+
+    @staticmethod
+    def _requested_entry_filter(request: web.Request) -> EntryFilter | None:
+        """The filters a calendar request carries, or None when malformed."""
+        raw_groups = request.query.get("groups", "")
+        parts = raw_groups.split(",") if raw_groups else []
+        if len(parts) > MAX_EVENT_PING_ROLES or not all(
+            part.isascii() and part.isdigit() and len(part) <= 20
+            for part in parts
+        ):
+            LOGGER.debug("Rejected calendar filter; reason=groups")
+            return None
+        return EntryFilter(
+            ping_role_ids=frozenset(int(part) for part in parts),
+            signed_up_only=request.query.get("mine") == "1",
+        )
+
+    def _ping_groups(self) -> list[dict[str, str]]:
+        """The groups events can ping, as the calendar's filter lists them.
+
+        Read from the bot's settings on every request rather than from the
+        configuration this server started with: /settings roles event_ping
+        takes effect without a restart. The ids go out as text because a
+        Discord id is larger than a JSON number can carry exactly.
+        """
+        guild = self._bot.get_guild(self._config.discord_command_guild_id)
+        if guild is None:
+            LOGGER.debug("Listed no calendar groups; reason=guild_unavailable")
+            return []
+        groups = [
+            {"id": str(role_id), "name": ping_group_label(role.name)}
+            for role_id in self._bot._config.event_ping_role_ids
+            if (role := guild.get_role(role_id)) is not None
+        ]
+        groups.sort(key=lambda group: group["name"].casefold())
+        return groups
+
+    async def _serialize_entries(
+        self,
+        entries: Sequence[CalendarEntry],
+    ) -> list[dict[str, object]]:
+        names = await self._display_names(
+            {entry.leader_discord_id for entry in entries}
+        )
+        return [self._serialize_entry(entry, names) for entry in entries]
 
     def _serialize_entry(
         self,

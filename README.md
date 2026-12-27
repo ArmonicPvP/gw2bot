@@ -463,6 +463,17 @@ pages.
 of repeating events. Events you are signed up for are highlighted. Every event
 post in Discord links to it.
 
+The list view shows events in order under the day they fall on, skipping days
+with none. It loads 50 at a time as you scroll, and ends after a year or 1,000
+events, whichever comes first.
+
+**Filters** apply to every view. Pick one or more groups to see only the events
+that ping any of them, or show only the events you are signed up for, which
+includes the waitlist and runs automatic sign-up will put you on. The groups are
+the roles in `/settings roles event_ping`, shown without a leading `[GW2]` or a
+trailing `Ping`. The chosen filters are kept in the page's address, so a
+refresh or a shared link keeps them.
+
 **Profit.** Each member can save their own GW2 API key (with the `tradingpost`
 permission) to see their Trading Post flipping profit. Sales are matched to
 purchases first-in-first-out, after the 5% listing and 10% exchange fees. The

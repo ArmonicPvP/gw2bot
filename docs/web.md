@@ -80,6 +80,29 @@ only after the realized report renders, because it reads the matches that
 report's load brings up to date; two loads matching the same member's history
 at once would add the same sales twice.
 
+## The calendar's filters and list
+
+Filtering happens on the server, for every view: `/api/events` and
+`/api/events/list` take the same `groups` (role ids, comma separated) and
+`mine=1`, and `EntryFilter` in `calendar.py` is the one place that decides what
+matches. The list could not filter in the browser, because fifty loaded events
+might hold two that match. Both answers carry `groups`, the roles
+`/settings roles event_ping` lists, read from the bot's live settings because
+the web server is not restarted when that setting changes. Their ids travel as
+text: a Discord id does not fit a JSON number.
+
+`/api/events/list` answers `LIST_PAGE_SIZE` events from a start, and names
+where it left off in `next` for the page to send back as `after`. That is a
+position (start and event id) and not a count, so a run posted or cancelled
+while somebody scrolls neither repeats a row nor skips one. `LIST_HORIZON` and
+`LIST_MAX_ENTRIES` end the list, which a repeating event never would.
+`event_list_page` reads the calendar in `LIST_WINDOW` steps until the page is
+full; keep that step under `PROJECTION_ENTRY_CAP` days, or a daily event's
+later runs go missing.
+
+The page keeps the view, date and filters in the address's fragment. A list
+starting today leaves its date out so a bookmark of it keeps starting today.
+
 ## `pages/` - one module per document
 
 | Module | What it holds |
